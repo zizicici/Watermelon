@@ -1,4 +1,6 @@
 import Foundation
+@preconcurrency import Photos
+import UIKit
 import MoreKit
 import os.log
 
@@ -11,6 +13,7 @@ final class HomeScreenStore {
     let dataManager: HomeIncrementalDataManager
     let executionCoordinator: HomeExecutionCoordinator
     let connectionController: HomeConnectionController
+    let peerDeviceService: PeerDeviceNodeService
     private let pipBridge: PiPExecutionBridge
     private let scopeController: HomeScopeController
     private var defaultSourceTracker: BackupDataSourceDefaultsTracker
@@ -24,7 +27,8 @@ final class HomeScreenStore {
     private lazy var autoConnectCoordinator = HomeAutoConnectCoordinator(hooks: .init(
         isReady: { [weak self] in
             guard let self else { return false }
-            return self.isAppActive && !self.isBrowserLinkPairingActive && !self.isBrowserLinkTransportActive
+            return self.isAppActive && self.peerDeviceService.servingConnection == nil
+                && !self.isBrowserLinkPairingActive && !self.isBrowserLinkTransportActive
                 && !self.isExecutionActive && !self.isMaintenanceBlocked
         },
         attempt: { [weak self] in self?.connectionController.attemptAutoConnect() ?? .finished }
@@ -61,11 +65,38 @@ final class HomeScreenStore {
     private(set) var isAppActive = false
     private(set) var isPresentationCatchingUp = false
 
-    // False between connect/switch and the sync that applies the new connection's snapshot.
-    private(set) var isRemoteReady: Bool = false
+    private enum RemoteMonthData: Equatable {
+        case unavailable
+        case storage(generation: UInt64)
+        case peer(id: ObjectIdentifier, current: Bool)
+    }
+
+    private var remoteMonthData: RemoteMonthData = .unavailable
+    var isRemoteReady: Bool {
+        switch remoteMonthData {
+        case .unavailable: return false
+        case .storage(let generation):
+            guard case .connected = connectionState else { return false }
+            return dependencies.appSession.snapshot.generation == generation
+        case .peer(let id, let current):
+            guard current, let peer = connectionController.peerConnection else { return false }
+            return ObjectIdentifier(peer) == id && peer.isReady
+        }
+    }
+
+    var canDisplayRemoteMonths: Bool {
+        switch connectionState {
+        case .peer(let peer):
+            guard peer.isConnected, case .peer(_, let current) = remoteMonthData else { return false }
+            return current || peer.libraryError == nil
+        case .connected: return isRemoteReady
+        case .connecting, .disconnected: return false
+        }
+    }
 
     var isSelectable: Bool {
         connectionState.isConnected
+            && !connectionController.hasPendingCredentialPrompt
             && localPhotoAccessState.isAuthorized
             && !isExecutionActive
             && !isLocalIndexReloading
@@ -80,7 +111,12 @@ final class HomeScreenStore {
     }
 
     var canInteractWithRemoteNode: Bool {
-        !isExecutionActive && !isMaintenanceBlocked
+        !isExecutionActive && !isMaintenanceBlocked && !connectionController.hasPendingCredentialPrompt
+    }
+
+    private var canAdoptIncomingPeer: Bool {
+        peerDeviceService.servingConnection == nil && !isExecutionActive && !isMaintenanceBlocked && !connectionController.hasPendingConnectionIntent &&
+            !isBrowserLinkPairingActive && !isBrowserLinkTransportActive
     }
 
     var isMaintenanceBlocked: Bool {
@@ -134,17 +170,17 @@ final class HomeScreenStore {
     var onSkipDecisionRequest: (@MainActor (LibraryMonthKey, RestoreItemFailure) async -> Bool)?
     var onDataSourceError: (@MainActor (LocalDataSourceError) -> Void)?
     var onDisconnecting: (() -> Void)?
-    var onNeedsPasswordPrompt: ((ServerProfileRecord, _ completion: @escaping (String) -> Void) -> Void)?
+    var onNeedsPasswordPrompt: ((ServerProfileRecord, _ completion: @escaping (String?) -> Void) -> Void)?
     var onNeedsSFTPHostKeyTrust: ((ServerProfileRecord, SFTPHostKeyPromptPolicy.Decision, String) async -> Bool)?
     var onConnectFailed: ((ServerProfileRecord, Error) -> Void)?
 
     // MARK: - Private
 
     private var wasExecutionActive = false
-    // A remote-snapshot change (e.g. a browser delete) can arrive while an execution/maintenance owns the remote
-    // view — the browser delete even posts it while still holding the execution lease. Remember it and flush the
-    // sync once the blocker clears, so Home's remote rows/counts don't stay stale until the next sync.
-    private var pendingRemoteSnapshotRefresh = false
+    private var uploadMonthSummaries: [LibraryMonthKey: BackupUploadMonthSummary] = [:]
+    private var isAdoptingPeer = false
+    private let remoteSnapshotRouter: HomeRemoteSnapshotRouter
+    var browserRemoteSource: LibraryRemoteSnapshotSource { remoteSnapshotRouter.source }
     private var lastMonthPhases: [LibraryMonthKey: MonthPlan.Phase] = [:]
     private var notificationObservers: [NSObjectProtocol] = []
     private var indexChangeObserverID: UUID?
@@ -166,16 +202,20 @@ final class HomeScreenStore {
             existingUserAlbumIdentifiers: { ids in photoLib.existingUserAlbumIdentifiers(in: ids) }
         ))
         let backupCoordinator = dependencies.backupCoordinator
+        let remoteRouter = HomeRemoteSnapshotRouter(coordinator: backupCoordinator)
+        self.remoteSnapshotRouter = remoteRouter
         let scopeController = self.scopeController
         self.dataManager = HomeIncrementalDataManager(
             photoLibraryService: dependencies.photoLibraryService,
             contentHashIndexRepository: ContentHashIndexRepository(databaseManager: dependencies.databaseManager),
             hooks: HomeIncrementalDataManager.Hooks(
-                remoteMonthSnapshot: { backupCoordinator.remoteMonthRawData(for: $0) },
+                remoteMonthSnapshot: { backupCoordinator.remoteMonthSnapshot(for: $0) },
                 currentScope: { scopeController.activeScope }
             )
         )
         self.dataManager.setAppActive(false)
+        self.peerDeviceService = PeerDeviceNodeService(dependencies: dependencies,
+            fetchAssets: { [dataManager] in await dataManager.fetchAssetsForPeerTransfer(localIdentifiers: $0) })
         self.connectionController = HomeConnectionController(dependencies: dependencies)
         let connectionCtrl = self.connectionController
         self.executionCoordinator = HomeExecutionCoordinator(
@@ -183,10 +223,19 @@ final class HomeScreenStore {
             dataAccess: HomeExecutionCoordinator.DataAccess(
                 localAssetIDs: { [dataManager] month in dataManager.localAssetIDs(for: month) },
                 localMonthGroupingTimeZone: { [dataManager] in dataManager.monthGroupingTimeZoneForLocalIndex() },
-                remoteOnlyItems: { [dataManager] month in try await dataManager.remoteOnlyItems(for: month) },
+                remoteOnlyItems: { [dataManager] month, query in
+                    try await dataManager.remoteOnlyItems(for: month, query: query)
+                },
                 syncRemoteData: { [dataManager, dependencies, weak connectionCtrl] in
-                    let active = connectionCtrl?.state.isConnected ?? false
-                    let revision = dataManager.remoteSnapshotRevisionForQuery(hasActiveConnection: active)
+                    if let peer = connectionCtrl?.peerConnection {
+                        if !peer.catalog.isCurrent { try? await peer.refreshCatalog() }
+                        return await dataManager.syncRemoteSnapshotOnProcessingQueue(
+                            state: peer.catalog.snapshot(), hasActiveConnection: peer.isConnected && peer.catalog.view() != nil,
+                            peerCatalog: peer.catalog)
+                    }
+                    let active = connectionCtrl?.state.isConnected == true
+                    let profileKey = connectionCtrl?.state.activeProfile.map(RemoteIndexSyncService.remoteProfileKey)
+                    let revision = dataManager.remoteSnapshotRevisionForQuery(hasActiveConnection: active, profileKey: profileKey)
                     let snapshotState = dependencies.backupCoordinator.currentRemoteSnapshotState(since: revision)
                     return await dataManager.syncRemoteSnapshotOnProcessingQueue(
                         state: snapshotState,
@@ -195,6 +244,18 @@ final class HomeScreenStore {
                 },
                 refreshLocalIndex: { [dataManager] assetIDs in
                     await dataManager.refreshLocalIndex(forAssetIDs: assetIDs)
+                },
+                allLocalAssetIDs: { [dataManager] in await dataManager.allAccessibleAssetIDs() },
+                beginPeerImportIndexCheck: { [dataManager] in await dataManager.beginPeerImportIndexCheck() },
+                finishPeerImportIndexCheck: { [dataManager] in await dataManager.finishPeerImportIndexCheck($0, prepared: $1) },
+                peerDownloadMatches: { [dataManager] in try await dataManager.peerDownloadMatches($0, in: $1) },
+                peerUploadMatches: { [dataManager] in try await dataManager.peerUploadMatches($0, in: $1) },
+                assetMonths: { [dataManager] identifiers in
+                    let assets = await dataManager.fetchAssetsForPeerTransfer(localIdentifiers: identifiers)
+                    let calendar = LibraryMonthKey.monthCalendar(preference: dataManager.monthGroupingTimeZoneForLocalIndex())
+                    return Dictionary(grouping: assets, by: {
+                        LibraryMonthKey.from(date: LibraryCreationDate.normalized($0.creationDate).date, calendar: calendar)
+                    }).mapValues { Set($0.map(\.localIdentifier)) }
                 }
             )
         )
@@ -223,6 +284,8 @@ final class HomeScreenStore {
     private func observeLocalIndexChanges() {
         indexChangeObserverID = dependencies.hashIndexRepository.changes.addCoalescedMainActorObserver { [weak self] in
             self?.refreshScheduler.enqueue(.reconcileLocal, coalescing: true)
+            self?.connectionController.peerConnection?.localLibraryChanged()
+            self?.peerDeviceService.servingConnection?.localLibraryChanged()
         }
     }
 
@@ -245,25 +308,8 @@ final class HomeScreenStore {
     }
 
     private func handleRemoteSnapshotChange() {
-        // Disconnected: irrelevant (no remote view; reconnect reconciles). Otherwise re-sync from the
-        // already-updated cache (no network) — but if an execution/maintenance currently owns the remote view
-        // (the browser delete posts this while still holding the execution lease), defer to when it clears
-        // instead of silently dropping the refresh.
-        guard connectionState.isConnected else { return }
-        guard isAppActive, !isExecutionActive, !isMaintenanceBlocked else {
-            pendingRemoteSnapshotRefresh = true
-            return
-        }
-        scheduleRefresh([.syncRemote, .notifyStructural])
-    }
-
-    // Ordering-independent: `exitExecution` clears the runtime flag BEFORE it posts the lifecycle notification, so
-    // whichever handler runs first, the refresh still happens — either the snapshot handler sets the latch and
-    // this flush clears it, or the snapshot handler runs after the flag cleared and schedules directly.
-    private func flushPendingRemoteSnapshotRefreshIfNeeded() {
-        guard isAppActive, pendingRemoteSnapshotRefresh, !isExecutionActive, !isMaintenanceBlocked, connectionState.isConnected else { return }
-        pendingRemoteSnapshotRefresh = false
-        scheduleRefresh([.syncRemote, .notifyStructural])
+        guard isAppActive, !isMaintenanceBlocked, case .connected = connectionState else { return }
+        refreshScheduler.enqueueRemoteChanges()
     }
 
     private func handleRemoteMaintenanceChange() {
@@ -278,8 +324,6 @@ final class HomeScreenStore {
 
         applyDefaultDataSourceIfNeeded()
         refreshScheduler.resumeIfPossible()
-        // Maintenance just ended — flush a remote-snapshot refresh deferred while it was active (coalesces with the sync below).
-        flushPendingRemoteSnapshotRefreshIfNeeded()
         guard changed else { return }
         // Sync first: verify's `replaceMonth` won't reach the grid until HomeIncrementalDataManager pulls the new revision.
         scheduleRefresh([.syncRemote, .notifyStructural])
@@ -318,6 +362,7 @@ final class HomeScreenStore {
             },
             reloadLocal: { [weak self] in
                 await self?.dataManager.reloadLocalIndex()
+                if let peer = self?.connectionController.peerConnection { try? await peer.refreshCatalog() }
             },
             reconcileLocal: { [weak self] in
                 await self?.dataManager.refreshLocalIndex(forAssetIDs: [], allowFullReload: false) ?? []
@@ -339,12 +384,12 @@ final class HomeScreenStore {
                 self.autoConnectCoordinator.request()
             },
             syncRemote: { [weak self] in
-                await self?.syncRemoteDataIfNeeded()
+                await self?.syncRemoteDataIfNeeded() ?? .init()
             },
-            onIterationComplete: { [weak self] work, scopeChanged, accessChanged, localMonths in
+            onIterationComplete: { [weak self] work, scopeChanged, accessChanged, changedMonths in
                 guard let self, self.isAppActive else { return }
-                if work == .reconcileLocal {
-                    if !localMonths.isEmpty { self.handleDataChange(localMonths) }
+                if work.isSubset(of: [.reconcileLocal, .syncRemote]) {
+                    if !changedMonths.isEmpty { self.handleDataChange(changedMonths) }
                     return
                 }
                 self.sectionBuilder.rebuildAll()
@@ -364,7 +409,8 @@ final class HomeScreenStore {
             isSelectable: { [weak self] in self?.isSelectable ?? false },
             isRemoteSelectionAllowed: { [weak self] in self?.isRemoteSelectionAllowed ?? false },
             isRemoteReady: { [weak self] in self?.isRemoteReady ?? false },
-            sections: { [weak self] in self?.sections ?? [] }
+            sections: { [weak self] in self?.sections ?? [] },
+            committedRow: { [weak self] in self?.sectionBuilder.committedRow(for: $0) }
         ))
     }
 
@@ -383,6 +429,27 @@ final class HomeScreenStore {
     // MARK: - Bind Sub-controllers
 
     private func bind() {
+        connectionController.connectPeer = { [peerDeviceService] profile, automatically in
+            try await peerDeviceService.connect(profile: profile, automatically: automatically)
+        }
+        connectionController.onPeerConnected = { [weak self] in self?.configurePeerConnection($0) }
+        connectionController.retainDisconnectedPeer = { [weak self] in self?.isExecutionActive == true }
+        peerDeviceService.canAcceptIncoming = { [weak self] in
+            guard let self else { return false }
+            return self.canAdoptIncomingPeer
+                && (self.connectionController.peerConnection == nil || self.peerDeviceService.isSettingUp)
+        }
+        peerDeviceService.onStartServing = { [weak self] connection in self?.configurePeerServices(connection) }
+        peerDeviceService.onEndServing = { [weak self] connection in
+            self?.executionCoordinator.endServing(connection)
+            self?.autoConnectCoordinator.resumeIfPossible()
+        }
+        peerDeviceService.onAdoptConnection = { [weak self] connection, _ in self?.adoptPeer(connection) }
+        peerDeviceService.onOutgoingStatusChanged = { [weak self] in self?.onChange?(.connectionProgress) }
+        peerDeviceService.onProfilesChanged = { [weak self] in
+            self?.connectionController.loadProfiles()
+            self?.onChange?(.connection)
+        }
         scopeController.onChange = { [weak self] in
             self?.onChange?(.selection)
         }
@@ -407,6 +474,11 @@ final class HomeScreenStore {
         executionCoordinator.onStateChanged = { @MainActor [weak self] in
             self?.handleExecutionChange()
         }
+        executionCoordinator.onUploadMonthSummary = { [weak self] month, summary in
+            guard let self, self.uploadMonthSummaries[month] != summary else { return }
+            self.uploadMonthSummaries[month] = summary
+            self.refreshScheduler.enqueueRemoteChanges()
+        }
         executionCoordinator.onAlert = { @MainActor [weak self] title, message in
             self?.onAlert?(title, message)
         }
@@ -415,6 +487,9 @@ final class HomeScreenStore {
         }
         connectionController.onStateChanged = { [weak self] in
             self?.handleConnectionChange()
+        }
+        connectionController.onConnectionIntentChanged = { [weak self] in
+            self?.onChange?(.connection)
         }
         connectionController.onProfilesChanged = { [weak self] in
             self?.onChange?(.structural)
@@ -425,7 +500,8 @@ final class HomeScreenStore {
         // Remote snapshot data accumulates in snapshotCache on the connection thread;
         // processing happens in handleConnectionChange once connected.
         connectionController.onNeedsPasswordPrompt = { [weak self] profile, completion in
-            self?.onNeedsPasswordPrompt?(profile, completion)
+            guard let prompt = self?.onNeedsPasswordPrompt else { completion(nil); return }
+            prompt(profile, completion)
         }
         connectionController.onNeedsSFTPHostKeyTrust = { [weak self] profile, decision, actual in
             guard let self, let confirm = self.onNeedsSFTPHostKeyTrust else { return false }
@@ -445,7 +521,7 @@ final class HomeScreenStore {
             return
         }
         dependencies.profileReachabilityService.setProfiles(
-            connectionController.savedProfiles,
+            connectionController.savedProfiles.filter { $0.resolvedStorageType.supportsRepositoryStorage },
             activeProfileID: connectionState.activeProfile?.id
         )
     }
@@ -457,10 +533,10 @@ final class HomeScreenStore {
         isAppActive = active
         if active { isPresentationCatchingUp = true }
         dataManager.setAppActive(active)
+        peerDeviceService.setActive(active)
         refreshScheduler.setActive(active)
         guard active else { return }
         refreshLocalPhotoAccessIfNeeded()
-        flushPendingRemoteSnapshotRefreshIfNeeded()
         scheduleRefresh([.reconcileLocal, .syncRemote, .notifyStructural])
         autoConnectCoordinator.resumeIfPossible()
     }
@@ -505,6 +581,16 @@ final class HomeScreenStore {
 
     // MARK: - Selection Actions
 
+    func selectionState(forRows rows: [HomeMonthRow], side: SelectionSide) -> HomeSelectionState {
+        selectionController.selectionState(forRows: rows, side: side)
+    }
+
+    func canSelect(_ side: SelectionSide) -> Bool { selectionController.canSelect(side) }
+
+    func canSelect(_ month: LibraryMonthKey, side: SelectionSide) -> Bool {
+        selectionController.canSelect(month, side: side)
+    }
+
     func toggleMonth(_ month: LibraryMonthKey, side: SelectionSide) {
         if selectionController.toggleMonth(month, side: side) {
             onChange?(.selection)
@@ -525,7 +611,48 @@ final class HomeScreenStore {
 
     // MARK: - Execution Actions
 
-    func startExecution(backup: [LibraryMonthKey], download: [LibraryMonthKey], complement: [LibraryMonthKey], incompletePolicy: IncompleteDownloadPolicy = .skip) {
+    fileprivate enum ExecutionDestination: Equatable {
+        case storage(profileKey: String, generation: UInt64)
+        case peer(ObjectIdentifier)
+    }
+
+    struct ExecutionSelection {
+        let backup: [LibraryMonthKey]
+        let download: [LibraryMonthKey]
+        let complement: [LibraryMonthKey]
+        fileprivate let destination: ExecutionDestination
+
+        var needsDownload: Bool { !download.isEmpty || !complement.isEmpty }
+    }
+
+    func executionSelection() -> ExecutionSelection? {
+        guard isSelectable, let destination = executionDestination() else { return nil }
+        return revalidate(.init(backup: selection.months(for: .backup), download: selection.months(for: .download),
+            complement: selection.months(for: .complement), destination: destination))
+    }
+
+    private func executionDestination() -> ExecutionDestination? {
+        if let peer = connectionController.peerConnection {
+            return peer.isConnected ? .peer(ObjectIdentifier(peer)) : nil
+        }
+        guard case .connected = connectionState else { return nil }
+        let session = dependencies.appSession.snapshot
+        guard let profile = session.activeProfile else { return nil }
+        return .storage(profileKey: RemoteIndexSyncService.remoteProfileKey(profile), generation: session.generation)
+    }
+
+    private func revalidate(_ request: ExecutionSelection) -> ExecutionSelection? {
+        guard executionDestination() == request.destination,
+              !request.needsDownload || (isRemoteSelectionAllowed && isRemoteReady) else { return nil }
+        let live = selection.revalidated(backup: request.backup, download: request.download, complement: request.complement)
+        let backup = live.backup.filter { selectionController.rowHasSide($0, .local) }
+        let download = live.download.filter { selectionController.rowHasSide($0, .remote) }
+        let complement = live.complement.filter { selectionController.rowHasSide($0, .local) && selectionController.rowHasSide($0, .remote) }
+        guard !backup.isEmpty || !download.isEmpty || !complement.isEmpty else { return nil }
+        return .init(backup: backup, download: download, complement: complement, destination: request.destination)
+    }
+
+    func startExecution(_ request: ExecutionSelection, incompletePolicy: IncompleteDownloadPolicy = .skip) {
         guard isSelectable else { return }
         _ = normalizeLocalLibraryScopeIfNeeded(shouldAlert: true)
         guard localDataSourceError == nil else {
@@ -534,20 +661,21 @@ final class HomeScreenStore {
         }
         guard !rejectIfMaintaining() else { return }
         guard !rejectIfLocalIndexBuilding() else { return }
-        // The confirm dialog captured these months before it opened; a reconcile/clear meanwhile may have
-        // dropped a side's truth, so re-validate against the live selection before entering execution.
-        let live = selection.revalidated(backup: backup, download: download, complement: complement)
-        guard !live.backup.isEmpty || !live.download.isEmpty || !live.complement.isEmpty else { return }
-        executionCoordinator.enter(backup: live.backup, download: live.download, complement: live.complement, incompletePolicy: incompletePolicy)
+        guard let live = revalidate(request) else { return }
+        executionCoordinator.enter(backup: live.backup, download: live.download, complement: live.complement,
+                                   incompletePolicy: incompletePolicy, peer: connectionController.peerConnection)
     }
 
-    // Total incomplete remote records across the given download/complement months — lets the UI prompt once,
-    // upfront, before starting a restore that would otherwise silently skip them.
-    func incompleteDownloadItemCount(download: [LibraryMonthKey], complement: [LibraryMonthKey]) async throws -> Int {
+    func incompleteDownloadItemCount(for request: ExecutionSelection) async throws -> Int {
+        guard isSelectable, let live = revalidate(request) else { throw HomeRemoteMonthUnavailable() }
+        guard case .storage(let profileKey, _) = live.destination else { return 0 }
         var count = 0
-        for month in Set(download).union(complement) {
-            count += try await dataManager.remoteOnlyItems(for: month).lazy.filter(\.isIncomplete).count
+        let query = HomeRemoteMonthQuery(profileKey: profileKey)
+        for month in live.download + live.complement {
+            guard executionDestination() == live.destination else { throw HomeRemoteMonthUnavailable() }
+            count += try await dataManager.remoteOnlyItems(for: month, query: query).lazy.filter(\.isIncomplete).count
         }
+        guard executionDestination() == live.destination else { throw HomeRemoteMonthUnavailable() }
         return count
     }
 
@@ -564,6 +692,94 @@ final class HomeScreenStore {
         guard !isBrowserLinkPairingActive, !isBrowserLinkTransportActive else { return }
         guard connectionState.activeProfile?.isBrowserLinkProfile != true else { return }
         connectionController.promptAndConnect(profile: profile)
+    }
+
+    func adoptPeer(_ connection: HomePeerConnection) {
+        guard canAdoptIncomingPeer else { connection.close(); return }
+        configurePeerConnection(connection)
+        connectionController.adoptPeer(connection)
+    }
+
+    private func configurePeerConnection(_ connection: HomePeerConnection) {
+        peerDeviceService.homeConnection = connection
+        connection.monthGroupingTimeZone = { [dataManager] in dataManager.monthGroupingTimeZoneForLocalIndex() }
+        isAdoptingPeer = true
+        defer { isAdoptingPeer = false }
+        configurePeerServices(connection)
+        connection.onCatalogChanged = { [weak self, weak connection] in
+            guard let self, let connection, self.connectionController.peerConnection === connection else { return }
+            self.scheduleRefresh(.syncRemote)
+        }
+        remoteSnapshotRouter.use(connection.catalog.source)
+        remoteMonthData = .unavailable
+        Task { try? await connection.refreshCatalog() }
+    }
+
+    private func ownsPeerServices(_ connection: HomePeerConnection) -> Bool {
+        connectionController.peerConnection === connection || peerDeviceService.servingConnection === connection
+    }
+
+    private func configurePeerServices(_ connection: HomePeerConnection) {
+        connection.transfer.authorizeIncoming = { [weak self, weak connection] offer in
+            guard let self, let connection, !self.isMaintenanceBlocked,
+                  self.ownsPeerServices(connection) else { return false }
+            if connection.isRequestingDownload { return await connection.transfer.photoAccess() }
+            return await self.executionCoordinator.acceptIncomingPeer(connection, offer: offer)
+        }
+        connection.transfer.onIncomingEvent = { [weak self, weak connection] event in
+            guard let self, let connection, self.ownsPeerServices(connection) else { return }
+            connection.receive(event)
+            self.executionCoordinator.handleIncomingPeerEvent(event, from: connection)
+        }
+        let bridge = PeerPhotoLibraryBridge(photoLibraryService: dependencies.photoLibraryService,
+            repository: dependencies.hashIndexRepository,
+            fetchAssets: { [dataManager] in await dataManager.fetchAssetsForPeerTransfer(localIdentifiers: $0) })
+        let publication = dependencies.peerImportPublication
+        let service = PeerLibraryLocalService(bridge: bridge,
+            loadAssets: { [dataManager] revision in
+                try await dataManager.peerLibraryAssets(since: revision, publication: publication)
+            },
+            fetchAssets: { [dataManager] in await dataManager.fetchAssetsForPeerTransfer(localIdentifiers: $0) },
+            prepareComparison: { [weak self, weak connection] handles in
+                guard let self, let connection, self.ownsPeerServices(connection) else {
+                    throw PeerLibraryError.disconnected
+                }
+                try await self.executionCoordinator.performPeerLibraryOperation(connection) {
+                    try await self.executionCoordinator.preparePeerComparison(handles: handles.map(Set.init))
+                }
+            }, export: { [weak self, weak connection] handles, plan in
+                guard let self, let connection, self.ownsPeerServices(connection) else {
+                    throw PeerLibraryError.disconnected
+                }
+                try await self.executionCoordinator.exportPeerAssets(handles, to: connection, plan: plan)
+            }, remove: { [weak self, weak connection] targets in
+                guard let self, let connection, self.ownsPeerServices(connection) else {
+                    throw PeerLibraryError.disconnected
+                }
+                try await self.executionCoordinator.performPeerLibraryOperation(connection) {
+                    let handles = targets.map(\.handle)
+                    let assets = await self.dataManager.fetchAssetsForPeerTransfer(localIdentifiers: Set(handles))
+                    guard assets.count == handles.count else { throw PeerLibraryError.notFound }
+                    let expected = Dictionary(uniqueKeysWithValues: targets.map { ($0.handle, $0) })
+                    guard assets.allSatisfy({ asset in
+                        expected[asset.localIdentifier]?.matches(
+                            creationDateMs: LibraryCreationDate.optionalMilliseconds(asset.creationDate),
+                            modificationDateMs: LibraryCreationDate.optionalMilliseconds(asset.modificationDate)) == true
+                    }) else { throw PeerLibraryError.stale }
+                    try Task.checkCancellation()
+                    do {
+                        try await PHPhotoLibrary.shared().performChanges { PHAssetChangeRequest.deleteAssets(assets as NSArray) }
+                    } catch let error as NSError where error.domain == PHPhotosErrorDomain && error.code == PHPhotosError.userCancelled.rawValue {
+                        throw CancellationError()
+                    }
+                    try self.dependencies.hashIndexRepository.deleteIndexEntries(assetIDs: handles)
+                    _ = await self.dataManager.refreshLocalIndex(forAssetIDs: Set(handles))
+                    connection.localLibraryChanged()
+                }
+            }, onCatalogClosed: { [dataManager] in
+                dataManager.resetPeerLibrary()
+            })
+        connection.serve(service, changes: [dataManager.peerLibraryChanges, publication.changes])
     }
 
     func disconnect() {
@@ -658,7 +874,7 @@ final class HomeScreenStore {
     }
 
     func progressPercent(for month: LibraryMonthKey) -> Double? {
-        let row = rowLookup[month]
+        let row = sectionBuilder.committedRow(for: month)
         let monthIntent = intent(for: month)
         let matched = row?.local?.backedUpCount ?? 0
 
@@ -705,10 +921,12 @@ final class HomeScreenStore {
     @discardableResult
     private func reconcileSelectionToVisibleSides() -> Bool {
         var localMonths = Set<LibraryMonthKey>()
-        var remoteMonths = Set<LibraryMonthKey>()
-        for (month, row) in sectionBuilder.rowLookup {
+        let reconcileRemote = isRemoteReady
+        var remoteMonths = reconcileRemote ? Set<LibraryMonthKey>() : selection.remoteMonths
+        for month in sectionBuilder.rowLookup.keys {
+            guard let row = sectionBuilder.committedRow(for: month) else { continue }
             if row.local != nil { localMonths.insert(month) }
-            if row.remote != nil { remoteMonths.insert(month) }
+            if reconcileRemote, row.remote != nil { remoteMonths.insert(month) }
         }
         return selectionController.intersect(localMonths: localMonths, remoteMonths: remoteMonths)
     }
@@ -725,10 +943,15 @@ final class HomeScreenStore {
         pipBridge.observeStateChange()
 
         let isNowActive = executionCoordinator.isActive
+        if executionCoordinator.phase != .uploading, !uploadMonthSummaries.isEmpty {
+            uploadMonthSummaries.removeAll()
+            scheduleRefresh(.syncRemote)
+        }
         homeLog.info("[HomeSync] handleExecutionChange: active=\(isNowActive), wasActive=\(self.wasExecutionActive)")
 
         if wasExecutionActive && !isNowActive {
             // Execution ended
+            connectionController.reconcilePeerConnection()
             selectionController.clear()
             wasExecutionActive = false
             applyDefaultDataSourceIfNeeded()
@@ -738,8 +961,6 @@ final class HomeScreenStore {
             applyDeferredScopeNormalizationIfNeeded(shouldAlert: true)
             refreshScheduler.resumeIfPossible()
 
-            // This full refresh subsumes any snapshot change deferred during the run, so clear the latch too.
-            pendingRemoteSnapshotRefresh = false
             scheduleRefresh([.reloadLocal, .syncRemote, .notifyStructural])
 
             onChange?(.execution(allPrevious))
@@ -784,8 +1005,7 @@ final class HomeScreenStore {
             onChange?(.structural)
             return
         }
-        // Execution (incl. a browser delete's lease) just ended — flush a remote-snapshot refresh deferred while it held.
-        flushPendingRemoteSnapshotRefreshIfNeeded()
+        connectionController.reconcilePeerConnection()
         guard !executionCoordinator.isActive, !wasExecutionActive else { return }
         applyDefaultDataSourceIfNeeded()
         refreshScheduler.resumeIfPossible()
@@ -793,14 +1013,23 @@ final class HomeScreenStore {
     }
 
     private func handleConnectionChange() {
+        peerDeviceService.refreshAdvertising()
         let stateDesc: String
         switch connectionState {
         case .connected: stateDesc = "connected"
         case .connecting: stateDesc = "connecting"
         case .disconnected: stateDesc = "disconnected"
+        case .peer: stateDesc = "peer"
         }
         homeLog.info("[HomeSync] handleConnectionChange: state=\(stateDesc)")
         pushProfilesToReachabilityService()
+        if let peer = connectionController.peerConnection {
+            remoteSnapshotRouter.use(peer.catalog.source)
+            if !peer.isConnected { remoteMonthData = .unavailable }
+            else if !peer.isReady, remoteMonthData == .peer(id: ObjectIdentifier(peer), current: true) {
+                remoteMonthData = .peer(id: ObjectIdentifier(peer), current: false)
+            }
+        } else { remoteSnapshotRouter.use(nil) }
 
         if !connectionState.isConnecting { applyDefaultDataSourceIfNeeded() }
 
@@ -808,6 +1037,11 @@ final class HomeScreenStore {
             executionCoordinator.failForMissingConnection()
         }
 
+        if connectionController.peerConnection != nil {
+            if !executionCoordinator.isActive { scheduleRefresh([.syncRemote, .notifyConnection]) }
+            onChange?(.connection)
+            return
+        }
         selectionController.clear()
 
         switch connectionState {
@@ -816,9 +1050,9 @@ final class HomeScreenStore {
             // the shared snapshotCache. A sync here with hasActiveConnection=false would clear
             // the remote engine and record a stale revision, causing the subsequent .connected
             // refresh to get an empty delta.
-            isRemoteReady = false
+            remoteMonthData = .unavailable
             scheduleRefresh([.notifyConnection])
-        case .connected, .disconnected:
+        case .connected, .disconnected, .peer:
             // Pure remote sync; bg-backup fingerprint/remote pickup is owned by the foreground-activation handler.
             scheduleRefresh([.syncRemote, .notifyConnection])
         }
@@ -827,7 +1061,7 @@ final class HomeScreenStore {
     // MARK: - Data Refresh
 
     private func applyDefaultDataSourceIfNeeded() {
-        guard !isExecutionActive, !isMaintenanceBlocked,
+        guard !isExecutionActive, !isMaintenanceBlocked, !isAdoptingPeer,
               let source = defaultSourceTracker.changedSource(profile: dependencies.appSession.activeProfile) else { return }
         for album in source.albums {
             albumDisplayCache[album.id] = LocalAlbumDescriptor(localIdentifier: album.id, title: album.name, assetCount: 0, thumbnailAssetIdentifier: nil)
@@ -844,25 +1078,50 @@ final class HomeScreenStore {
         }
     }
 
-    func syncRemoteDataIfNeeded() async {
-        guard !connectionState.isConnecting else { return }
+    private func syncRemoteDataIfNeeded() async -> HomeRefreshScheduler.RemoteRefreshResult {
+        guard !connectionState.isConnecting else { return .init() }
+        let previousMonthData = remoteMonthData
+        if let peer = connectionController.peerConnection {
+            let snapshot = peer.catalog.snapshot()
+            let hasPeerMonths = peer.isConnected && snapshot.monthSummaries != nil
+            var changedMonths = await dataManager.syncRemoteSnapshotOnProcessingQueue(
+                state: snapshot, hasActiveConnection: hasPeerMonths,
+                peerCatalog: peer.catalog)
+            if connectionController.peerConnection === peer {
+                changedMonths.formUnion(sectionBuilder.setUploadSummaries([:]))
+                if !peer.isConnected || !hasPeerMonths { remoteMonthData = .unavailable }
+                else {
+                    let current = peer.isReady && snapshot.isAuthoritative && snapshot.revision == peer.catalog.currentRevision()
+                    remoteMonthData = .peer(id: ObjectIdentifier(peer), current: current)
+                }
+            }
+            return .init(changedMonths: changedMonths, readinessChanged: remoteMonthData != previousMonthData)
+        }
         let start = CFAbsoluteTimeGetCurrent()
+        let sessionGeneration = dependencies.appSession.snapshot.generation
         let active = connectionState.isConnected
         let activeProfileIdentity = connectionState.activeProfile?.runtimeConnectionIdentity
-        let revision = dataManager.remoteSnapshotRevisionForQuery(hasActiveConnection: active)
+        let profileKey = connectionState.activeProfile.map(RemoteIndexSyncService.remoteProfileKey)
+        let revision = dataManager.remoteSnapshotRevisionForQuery(hasActiveConnection: active, profileKey: profileKey)
         let snapshotState = dependencies.backupCoordinator.currentRemoteSnapshotState(
             since: revision
         )
-        await dataManager.syncRemoteSnapshotOnProcessingQueue(state: snapshotState, hasActiveConnection: active)
+        let uploadSummaries = uploadMonthSummaries
+        var changedMonths = await dataManager.syncRemoteSnapshotOnProcessingQueue(state: snapshotState, hasActiveConnection: active)
         // Only mark ready if this sync still matches the live connection — a switch may have landed
         // mid-await, and a stale prior-connection sync must not lift the overlay over the new remote.
-        if active,
-           connectionState.isConnected,
-           connectionState.activeProfile?.runtimeConnectionIdentity == activeProfileIdentity {
-            isRemoteReady = snapshotState.isAuthoritative && !dependencies.backupCoordinator.remoteSnapshotRequiresReconciliation
+        if connectionController.peerConnection == nil,
+           dependencies.appSession.snapshot.generation == sessionGeneration,
+           connectionState.isConnected == active, connectionState.activeProfile?.runtimeConnectionIdentity == activeProfileIdentity {
+            let ownsSnapshot = active && snapshotState.profileKey == profileKey
+            changedMonths.formUnion(sectionBuilder.setUploadSummaries(ownsSnapshot ? uploadSummaries : [:]))
+            remoteMonthData = ownsSnapshot && snapshotState.isAuthoritative
+                && !dependencies.backupCoordinator.remoteSnapshotRequiresReconciliation
+                ? .storage(generation: sessionGeneration) : .unavailable
         }
         let elapsed = CFAbsoluteTimeGetCurrent() - start
         homeLog.info("[HomeSync] syncRemoteDataIfNeeded: revision=\(revision.map { String($0) } ?? "nil"), connected=\(active), deltaMonths=\(snapshotState.monthDeltas.count), \(String(format: "%.3f", elapsed))s")
+        return .init(changedMonths: changedMonths, readinessChanged: remoteMonthData != previousMonthData)
     }
 
     @discardableResult

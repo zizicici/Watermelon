@@ -115,18 +115,8 @@ enum SFTPErrorClassifier {
                 return false
             }
         }
-        if let sftp = error as? SFTPError {
-            if case .connectionClosed = sftp { return true }
-            // The server reported the SFTP connection died mid-request — a reconnect recovers it.
-            if case .errorStatus(let status) = sftp,
-               isConnectionUnavailableStatus(status) { return true }
-        }
-        if let status = error as? SFTPMessage.Status {
-            return isConnectionUnavailableStatus(status)
-        }
+        if isRepositoryUnavailable(error) { return true }
         if error is NIOSSHError { return true }
-        if error is NIOConnectionError { return true }
-        if let channel = error as? ChannelError, case .connectTimeout = channel { return true }
         let nsError = error as NSError
         if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error,
            isConnectionUnavailable(underlying) {
@@ -143,6 +133,16 @@ enum SFTPErrorClassifier {
             return networkCodes.contains(nsError.code)
         }
         return false
+    }
+
+    nonisolated static func isRepositoryUnavailable(_ error: Error) -> Bool {
+        if let sftp = error as? SFTPError {
+            if case .connectionClosed = sftp { return true }
+            if case .errorStatus(let status) = sftp { return isConnectionUnavailableStatus(status) }
+        }
+        if let status = error as? SFTPMessage.Status { return isConnectionUnavailableStatus(status) }
+        if let channel = error as? ChannelError, case .connectTimeout = channel { return true }
+        return error is NIOConnectionError
     }
 
     private nonisolated static func isNotFoundStatus(_ status: SFTPMessage.Status) -> Bool {

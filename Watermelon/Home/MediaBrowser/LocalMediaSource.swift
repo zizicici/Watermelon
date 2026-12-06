@@ -54,16 +54,29 @@ final class LocalMediaSource: MediaBrowserSource, @unchecked Sendable {
 
     @concurrent func loadLocalProjection(
         _ projection: LibraryPresenceIndex.BrowserLocalProjectionInput? = nil,
+        preparePresence: Bool = false,
         excludingBackedUpFingerprints: Set<Data> = [],
+        excludingBackedUpFingerprintsByMonth: [LibraryMonthKey: Set<Data>]? = nil,
         monthGroupingTimeZone: MonthGroupingTimeZonePreference = .frozenCurrent(),
         includeFileSizes: Bool = false
     ) async -> MediaBrowserLoadResult {
-        let browserInput = projection ?? presenceIndex.browserLocalProjectionInput()
+        let browserInput: LibraryPresenceIndex.BrowserLocalProjectionInput
+        if let projection { browserInput = projection }
+        else if preparePresence {
+            guard let prepared = await presenceIndex.prepareLocalBrowserProjection() else {
+                return Task.isCancelled ? .cancelled : .stale
+            }
+            browserInput = prepared
+        } else { browserInput = presenceIndex.browserLocalProjectionInput() }
         let profileKey = browserInput.profileKey
         let photoAuthorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+        let peerPresence = browserInput.peerMonthPresence
+        if excludingBackedUpFingerprintsByMonth == nil, let peerPresence,
+           peerPresence.monthGroupingTimeZone != monthGroupingTimeZone { return .stale }
         guard let content = await project(
             browserInput: browserInput,
             excludingBackedUpFingerprints: excludingBackedUpFingerprints,
+            fingerprintsByMonth: excludingBackedUpFingerprintsByMonth ?? peerPresence?.fingerprintsByMonth,
             monthGroupingTimeZone: monthGroupingTimeZone
         ) else { return Task.isCancelled ? .cancelled : .stale }
         var sections = content.sections
@@ -84,12 +97,14 @@ final class LocalMediaSource: MediaBrowserSource, @unchecked Sendable {
         guard monthGroupingTimeZone == .frozenCurrent(),
               presenceIndex.browserLocalProjectionInput().profileKey == profileKey,
               PHPhotoLibrary.authorizationStatus(for: .readWrite) == photoAuthorization else { return .stale }
-        return .loaded(MediaBrowserContent(sections: sections, localFingerprintAliases: content.localFingerprintAliases))
+        return .loaded(MediaBrowserContent(sections: sections, localFingerprintAliases: content.localFingerprintAliases,
+            localFingerprintAliasMonths: content.localFingerprintAliasMonths))
     }
 
     private func project(
         browserInput: LibraryPresenceIndex.BrowserLocalProjectionInput,
         excludingBackedUpFingerprints: Set<Data>,
+        fingerprintsByMonth: [LibraryMonthKey: Set<Data>]?,
         monthGroupingTimeZone: MonthGroupingTimeZonePreference
     ) async -> MediaBrowserContent? {
         let photoLibraryService = photoLibraryService
@@ -100,6 +115,7 @@ final class LocalMediaSource: MediaBrowserSource, @unchecked Sendable {
             let startedAt = CFAbsoluteTimeGetCurrent()
             guard !Task.isCancelled else { return .empty }
             var localFingerprintAliases: [String: Data] = [:]
+            var localFingerprintAliasMonths: [String: LibraryMonthKey] = [:]
             var fingerprintByLocalID: [String: LocalAssetFingerprintRecord] = [:]
             var databaseMs = 0.0
             var photoFetchMs = 0.0
@@ -119,6 +135,7 @@ final class LocalMediaSource: MediaBrowserSource, @unchecked Sendable {
                     from: homeSeed,
                     backedUpFingerprints: browserInput.backedUpFingerprints,
                     excludingBackedUpFingerprints: excludingBackedUpFingerprints,
+                    fingerprintsByMonth: fingerprintsByMonth,
                     shouldCancel: { Task.isCancelled }
                 ) else { return .empty }
                 projectionMs = (CFAbsoluteTimeGetCurrent() - projectionStartedAt) * 1_000
@@ -147,16 +164,24 @@ final class LocalMediaSource: MediaBrowserSource, @unchecked Sendable {
                     LibraryPresenceIndex.isRowCurrent(recordUpdatedAt: r.updatedAt, assetModificationDate: asset.modificationDate) ? r.fingerprint : nil
                 }
                 let fingerprint = actualFingerprint
-                if let fingerprint,
+                if fingerprintsByMonth == nil, let fingerprint,
                    excludingBackedUpFingerprints.contains(fingerprint) {
                     localFingerprintAliases[localID] = fingerprint
                     return
                 }
                 // "Backed up" = the remote record has real media (a partial-but-has-media record counts). A local
                 // twin of a config-only / phantom record isn't backed up, so it reads `.localOnly` and offers Upload.
-                let onRemote = fingerprint.map { browserInput.backedUpFingerprints.contains($0) } ?? false
                 let created = LibraryCreationDate.normalized(asset.creationDate)
                 let month = monthMemo.month(for: created.date)
+                if let fingerprint, let fingerprintsByMonth,
+                   excludingBackedUpFingerprints.contains(fingerprint), fingerprintsByMonth[month]?.contains(fingerprint) == true {
+                    localFingerprintAliases[localID] = fingerprint
+                    localFingerprintAliasMonths[localID] = month
+                    return
+                }
+                let onRemote = fingerprint.map { fingerprint in
+                    fingerprintsByMonth.map { $0[month]?.contains(fingerprint) == true } ?? browserInput.backedUpFingerprints.contains(fingerprint)
+                } ?? false
                 let item = MediaBrowserItem(
                     kind: kind,
                     creationDateMs: created.milliseconds,
@@ -227,7 +252,8 @@ final class LocalMediaSource: MediaBrowserSource, @unchecked Sendable {
                 startedAt: startedAt,
                 details: "query=\(queryName) source=fallback assets=\(assetCount) fingerprints=\(fingerprintByLocalID.count) sections=\(sections.count) monthCalcs=\(monthMemo.calculationCount) dbMs=\(String(format: "%.1f", databaseMs)) photoFetchMs=\(String(format: "%.1f", photoFetchMs)) projectMs=\(String(format: "%.1f", projectionMs)) sectionMs=\(String(format: "%.1f", sectionMs))"
             )
-            return MediaBrowserContent(sections: sections, localFingerprintAliases: localFingerprintAliases)
+            return MediaBrowserContent(sections: sections, localFingerprintAliases: localFingerprintAliases,
+                localFingerprintAliasMonths: localFingerprintAliasMonths)
         }
     }
 
@@ -235,20 +261,25 @@ final class LocalMediaSource: MediaBrowserSource, @unchecked Sendable {
         from seed: HomeBrowserLocalSeed,
         backedUpFingerprints: Set<Data>,
         excludingBackedUpFingerprints: Set<Data> = [],
+        fingerprintsByMonth: [LibraryMonthKey: Set<Data>]? = nil,
         shouldCancel: () -> Bool = { false }
     ) -> MediaBrowserContent? {
         var localFingerprintAliases: [String: Data] = [:]
+        var localFingerprintAliasMonths: [String: LibraryMonthKey] = [:]
         var byMonth: [LibraryMonthKey: [MediaBrowserItem]] = [:]
         byMonth.reserveCapacity(min(seed.assets.count, 256))
         for asset in seed.assets {
             guard !shouldCancel() else { return nil }
             let fingerprint = asset.fingerprint
-            if let fingerprint,
-               excludingBackedUpFingerprints.contains(fingerprint) {
+            if let fingerprint, excludingBackedUpFingerprints.contains(fingerprint),
+               fingerprintsByMonth.map({ $0[asset.month]?.contains(fingerprint) == true }) ?? true {
                 localFingerprintAliases[asset.localIdentifier] = fingerprint
+                if fingerprintsByMonth != nil { localFingerprintAliasMonths[asset.localIdentifier] = asset.month }
                 continue
             }
-            let onRemote = fingerprint.map { backedUpFingerprints.contains($0) } ?? false
+            let onRemote = fingerprint.map { fingerprint in
+                fingerprintsByMonth.map { $0[asset.month]?.contains(fingerprint) == true } ?? backedUpFingerprints.contains(fingerprint)
+            } ?? false
             byMonth[asset.month, default: []].append(MediaBrowserItem(
                 kind: asset.kind,
                 creationDateMs: asset.creationDateMs,
@@ -263,7 +294,8 @@ final class LocalMediaSource: MediaBrowserSource, @unchecked Sendable {
                 items: Self.sortedIfNeeded(byMonth[month] ?? [])
             )
         }
-        return MediaBrowserContent(sections: sections, localFingerprintAliases: localFingerprintAliases)
+        return MediaBrowserContent(sections: sections, localFingerprintAliases: localFingerprintAliases,
+            localFingerprintAliasMonths: localFingerprintAliasMonths)
     }
 
     private static func sortedIfNeeded(

@@ -25,7 +25,8 @@ enum LocalDownloadIndexPreflight {
     static func run(
         assetIDs: Set<String>,
         buildService: any LocalHashIndexBuilding,
-        iCloudPhotoBackupMode: ICloudPhotoBackupMode
+        iCloudPhotoBackupMode: ICloudPhotoBackupMode,
+        iCloudAttempts: Int = 1
     ) async throws {
         try Task.checkCancellation()
         let staleAssetIDs = try await buildService.assetIDsRequiringBuild(from: assetIDs)
@@ -37,19 +38,23 @@ enum LocalDownloadIndexPreflight {
         )
         try Task.checkCancellation()
         var result = initial
-        if !initial.unavailableAssetIDs.isEmpty, iCloudPhotoBackupMode == .enable {
-            let recovery = try await buildService.buildIndex(
-                for: initial.unavailableAssetIDs, workerCount: 1, allowNetworkAccess: true,
-                progressHandler: nil, tickHandler: nil
-            )
-            try Task.checkCancellation()
-            result = LocalHashIndexBuildResult(
-                requestedAssetIDs: initial.requestedAssetIDs,
-                readyAssetIDs: initial.readyAssetIDs.union(recovery.readyAssetIDs),
-                unavailableAssetIDs: recovery.unavailableAssetIDs,
-                failedAssetIDs: initial.failedAssetIDs.union(recovery.failedAssetIDs),
-                missingAssetIDs: initial.missingAssetIDs.union(recovery.missingAssetIDs)
-            )
+        if iCloudPhotoBackupMode == .enable {
+            for attempt in 0..<iCloudAttempts {
+                guard !result.unavailableAssetIDs.isEmpty else { break }
+                if attempt > 0 { try await Task.sleep(for: .seconds(3)) }
+                let recovery = try await buildService.buildIndex(
+                    for: result.unavailableAssetIDs, workerCount: 1, allowNetworkAccess: true,
+                    progressHandler: nil, tickHandler: nil
+                )
+                try Task.checkCancellation()
+                result = LocalHashIndexBuildResult(
+                    requestedAssetIDs: result.requestedAssetIDs,
+                    readyAssetIDs: result.readyAssetIDs.union(recovery.readyAssetIDs),
+                    unavailableAssetIDs: recovery.unavailableAssetIDs,
+                    failedAssetIDs: result.failedAssetIDs.union(recovery.failedAssetIDs),
+                    missingAssetIDs: result.missingAssetIDs.union(recovery.missingAssetIDs)
+                )
+            }
         }
         guard result.incompleteAssetIDs.isEmpty else {
             throw LocalIndexIncompleteError(result: result, iCloudPhotoBackupMode: iCloudPhotoBackupMode)

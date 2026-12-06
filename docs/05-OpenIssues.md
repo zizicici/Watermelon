@@ -141,3 +141,7 @@
 5. **兼容模式下 alias 保护与新 direct-PUT scratch 回收(已按字节区分)**:为防止删到 legacy temp→MOVE 的 alias scratch 连累 canonical,非独立后端上 cleanup 只跳过与 canonical **字节相同**的 valid redundant month scratch(alias 一定字节相同),以及 version / migrate scratch;**字节不同**的 redundant scratch 仍回收(alias 不可能字节不同)。这样新代码 direct-PUT 留下的、在 canonical 前进后已字节不同的 stale `.tmp`,会在下次 cleanup 被清掉,不会长期累积。残留只剩「与当前 canonical 字节相同的当前恢复 scratch 自删故障」这一种,且它一旦 canonical 前进就变字节不同、被回收——**自愈、无数据损坏**。
    - 相关数据损坏点已修:`preferredRecoveryCandidate` 在非独立后端不再"单个 `.tmp` 优先",改按 mtime 取最新,避免旧 `.tmp` 被优先恢复而丢掉更新的 `.bak` 账本(见 `OrphanCleanupLiteTests` 的 `旧 .tmp + 新 .bak + invalid canonical → 恢复 .bak` 回归)。
    - 注:`LeftoverFileScanner`「检查残留文件」只扫数据文件与有 manifest 的月份,**不**清 `.watermelon/months/*.tmp/.bak`;这类 scratch 的回收只走 `OrphanCleanupLite`。
+
+## 17. Wi-Fi Aware 间歇性重连失败
+
+Wi-Fi Aware 偶发发现设备后连接超时，重新发现或续发布后可恢复。初次连接与任务恢复均有一次有限重试，但连续重连失败仍未根治。需进一步定位端点更新与连接生命周期，并完成网络切换、后台恢复和长时间连接验证。

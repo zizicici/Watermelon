@@ -371,7 +371,11 @@ enum MediaMetadataLoader {
             withLocalIdentifiers: [localIdentifier],
             options: PhotoLibraryService.makeAssetFetchOptions()
         ).firstObject else { return nil }
+        return await localDocument(for: asset, item: item, allowNetworkAccess: allowNetworkAccess)
+    }
 
+    nonisolated static func localDocument(for asset: PHAsset, item: MediaBrowserItem,
+                                          allowNetworkAccess: Bool) async -> MediaMetadataDocument? {
         let resources = PHAssetResource.assetResources(for: asset)
         let resource = preferredResource(in: resources, for: item.kind)
         let location = asset.location

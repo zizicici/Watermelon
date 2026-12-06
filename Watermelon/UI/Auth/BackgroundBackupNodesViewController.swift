@@ -90,8 +90,8 @@ final class BackgroundBackupNodesViewController: UIViewController {
     }
 
     private func reloadProfiles() {
-        let all = (try? dependencies.databaseManager.fetchServerProfiles()) ?? []
-        sections = all.groupedByStorageType(excluding: [.externalVolume])
+        let profiles = (try? dependencies.databaseManager.fetchBackgroundBackupEligibleProfiles()) ?? []
+        sections = profiles.groupedByStorageType()
         tableView.reloadData()
         reloadDataSourceErrors()
     }

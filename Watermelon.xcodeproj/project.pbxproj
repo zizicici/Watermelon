@@ -23,6 +23,7 @@
 		14FB00062FEA000100000001 /* FirebaseAnalyticsWithoutAdIdSupport in Frameworks */ = {isa = PBXBuildFile; productRef = 14FB00052FEA000100000001 /* FirebaseAnalyticsWithoutAdIdSupport */; };
 		1FA88BC501DC6CDE49D62941 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 55784EA3B978EE3197A59404 /* Foundation.framework */; };
 		224E0653EB5B7EB82D0E3835 /* GRDB in Frameworks */ = {isa = PBXBuildFile; productRef = 144234A62F4EAFE800293274 /* GRDB */; };
+		3CCCCC102FAD720E00110001 /* _CryptoExtras in Frameworks */ = {isa = PBXBuildFile; productRef = 3CCCCC112FAD720E00110001 /* _CryptoExtras */; };
 		772FD6D7F2F82EB5F0CE1EE9 /* AMSMB2 in Frameworks */ = {isa = PBXBuildFile; productRef = 14B0C0A32F4F000100111111 /* AMSMB2 */; };
 /* End PBXBuildFile section */
 
@@ -134,6 +135,7 @@
 				144234AA2F4EAFF500293274 /* SnapKit in Frameworks */,
 				14C5C5692F84CEF200939535 /* MarqueeLabel in Frameworks */,
 				144234A42F4EAFC200293274 /* Kingfisher in Frameworks */,
+				3CCCCC102FAD720E00110001 /* _CryptoExtras in Frameworks */,
 				14C2ED952FAD720E0040F2FD /* Citadel in Frameworks */,
 				14B0C0A12F4F000100111111 /* AMSMB2 in Frameworks */,
 				14D1E0012FA50EF800B21C69 /* MoreKit in Frameworks */,
@@ -250,6 +252,7 @@
 				14D1E0032FA50EF800B21C69 /* MoreKit */,
 				14FB00022FEA000100000001 /* FirebaseCrashlytics */,
 				14FB00052FEA000100000001 /* FirebaseAnalyticsWithoutAdIdSupport */,
+				3CCCCC112FAD720E00110001 /* _CryptoExtras */,
 				14C2ED942FAD720E0040F2FD /* Citadel */,
 				14AB00022FF0000100000001 /* WebRTC */,
 			);
@@ -332,6 +335,7 @@
 				14C5C5672F84CEF200939535 /* XCRemoteSwiftPackageReference "MarqueeLabel" */,
 				14D1E0022FA50EF800B21C69 /* XCRemoteSwiftPackageReference "MoreKit" */,
 				14FB00012FEA000100000001 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */,
+				3CCCCC122FAD720E00110001 /* XCRemoteSwiftPackageReference "swift-crypto" */,
 				14C2ED932FAD720E0040F2FD /* XCRemoteSwiftPackageReference "Citadel" */,
 				14AB00012FF0000100000001 /* XCRemoteSwiftPackageReference "WatermelonWebRTC" */,
 			);
@@ -851,6 +855,14 @@
 				minimumVersion = 11.0.0;
 			};
 		};
+		3CCCCC122FAD720E00110001 /* XCRemoteSwiftPackageReference "swift-crypto" */ = {
+			isa = XCRemoteSwiftPackageReference;
+			repositoryURL = "https://github.com/apple/swift-crypto.git";
+			requirement = {
+				kind = exactVersion;
+				version = 3.15.1;
+			};
+		};
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
@@ -913,6 +925,11 @@
 			isa = XCSwiftPackageProductDependency;
 			package = 14FB00012FEA000100000001 /* XCRemoteSwiftPackageReference "firebase-ios-sdk" */;
 			productName = FirebaseAnalyticsWithoutAdIdSupport;
+		};
+		3CCCCC112FAD720E00110001 /* _CryptoExtras */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 3CCCCC122FAD720E00110001 /* XCRemoteSwiftPackageReference "swift-crypto" */;
+			productName = _CryptoExtras;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

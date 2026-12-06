@@ -128,7 +128,7 @@ final class MediaBrowserDropSelectionTests: XCTestCase {
         fixture.assertAvailability(send: true, scope: true)
     }
 
-    func testGestureCompletionStillHonorsEmptySelectionDestinationAndQuota() async throws {
+    func testGestureCompletionHonorsDestinationAndShowsUpgradeInsteadOfSendingOverQuota() async throws {
         let fixture = try Fixture()
         defer { fixture.close() }
         try await fixture.show()
@@ -143,11 +143,19 @@ final class MediaBrowserDropSelectionTests: XCTestCase {
         for index in 1...3 { try fixture.toggle(index) }
         fixture.beginNative(at: 0)
         fixture.endNative()
-        fixture.assertAvailability(send: false, scope: true)
+        fixture.assertAvailability(send: true, scope: true)
+        let upgradeActions = try XCTUnwrap(fixture.sendButton.menu).children.compactMap { $0 as? UIAction }
+        XCTAssertEqual(upgradeActions.map(\.title), [String(localized: "pro.entry.discover")])
+        XCTAssertFalse(fixture.controller.runExternalSelectionAction { _ in
+            XCTFail("Over-quota selection started a transfer")
+            return false
+        })
         fixture.beginNative(at: 3)
         fixture.deselectNative(at: 3)
         fixture.endNative()
         fixture.assertAvailability(send: true, scope: true)
+        let destinations = try XCTUnwrap(fixture.sendButton.menu).children.compactMap { $0 as? UIAction }
+        XCTAssertEqual(destinations.map(\.title), ["Test destination"])
 
         fixture.beginNative(at: 0)
         for index in 0...2 { fixture.deselectNative(at: index) }
@@ -218,7 +226,8 @@ final class MediaBrowserDropSelectionTests: XCTestCase {
                 actionRunner: runner, presenceIndex: presence, title: "Drop selection test", selectionAction: .init(
                     buttonTitle: "TestSend", symbolName: "paperplane", initialOptions: .defaultOption,
                     accessPolicy: { .init(isPro: gates.isPro) }, canChooseDestination: { gates.destinationAvailable },
-                    makeMenu: { _ in UIMenu(children: []) }, perform: { _, _, _, _, _ in false }),
+                    makeMenu: { _ in UIMenu(children: [UIAction(title: "Test destination") { _ in }]) },
+                    perform: { _, _, _, _, _ in false }),
                 transferLocalLibrary: library)
             let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
             previousKeyWindow = scene.keyWindow

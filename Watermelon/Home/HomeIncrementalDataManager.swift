@@ -5,17 +5,28 @@ struct HomeLocalIndexReadError: LocalizedError {
     var errorDescription: String? { String(localized: "home.localIndex.error.title") }
 }
 
+struct HomeRemoteMonthUnavailable: LocalizedError {
+    var errorDescription: String? { String(localized: "home.overlay.scanningIndex") }
+}
+
+struct HomeRemoteMonthQuery: Sendable {
+    let profileKey: String
+    var allowsLastConfirmed = false
+}
+
 @MainActor
 final class HomeIncrementalDataManager: NSObject, PHPhotoLibraryChangeObserver {
     struct Hooks {
-        let remoteMonthSnapshot: @Sendable (LibraryMonthKey) -> RemoteLibraryMonthDelta?
+        let remoteMonthSnapshot: @Sendable (LibraryMonthKey) -> RemoteLibraryMonthSnapshot?
         let currentScope: @MainActor () -> HomeLocalLibraryScope
     }
 
-    private let processingWorker: HomeDataProcessingWorker
+    private nonisolated let processingWorker: HomeDataProcessingWorker
     let fileSizeCoordinator: HomeFileSizeScanCoordinator
     nonisolated let browserLocalSeedChanges = ChangeSignal<Void>()
+    nonisolated var peerLibraryChanges: ChangeSignal<Void> { processingWorker.peerLibraryChanges }
     private let hooks: Hooks
+    private var sizeChangeObserver: UUID?
 
     private var isObservingPhotoLibrary = false
     private var cachedMonthGroupingTimeZone: MonthGroupingTimeZonePreference = .frozenCurrent()
@@ -44,6 +55,11 @@ final class HomeIncrementalDataManager: NSObject, PHPhotoLibraryChangeObserver {
         )
         self.hooks = hooks
         super.init()
+        sizeChangeObserver = fileSizeCoordinator.persistedSizeChanges.addObserver { worker.peerLibrarySizesChanged($0) }
+    }
+
+    deinit {
+        if let sizeChangeObserver { fileSizeCoordinator.persistedSizeChanges.removeObserver(sizeChangeObserver) }
     }
 
     func setAppActive(_ active: Bool) {
@@ -51,16 +67,55 @@ final class HomeIncrementalDataManager: NSObject, PHPhotoLibraryChangeObserver {
         fileSizeCoordinator.setActive(active)
     }
 
-    func remoteSnapshotRevisionForQuery(hasActiveConnection: Bool) -> UInt64? {
-        processingWorker.remoteSnapshotRevisionForQuery(hasActiveConnection: hasActiveConnection)
+    func remoteSnapshotRevisionForQuery(hasActiveConnection: Bool, profileKey: String?) -> UInt64? {
+        processingWorker.remoteSnapshotRevisionForQuery(hasActiveConnection: hasActiveConnection, profileKey: profileKey)
     }
 
     func monthGroupingTimeZoneForLocalIndex() -> MonthGroupingTimeZonePreference {
         cachedMonthGroupingTimeZone
     }
 
+    func fetchAssetsForPeerTransfer(localIdentifiers: Set<String>) async -> [PHAsset] {
+        await processingWorker.fetchAssetsForPeerTransfer(localIdentifiers: localIdentifiers)
+    }
+
     func allAccessibleAssetIDs() async -> Set<String> {
         await processingWorker.allAccessibleAssetIDs()
+    }
+
+    func beginPeerImportIndexCheck() async -> HomeDataProcessingWorker.PeerImportIndexInput? {
+        registerPhotoLibraryObserverIfNeeded()
+        return await processingWorker.beginPeerImportIndexCheck()
+    }
+
+    func finishPeerImportIndexCheck(_ input: HomeDataProcessingWorker.PeerImportIndexInput, prepared: Bool) async {
+        await processingWorker.finishPeerImportIndexCheck(input, prepared: prepared)
+    }
+
+    func peerLibraryAssets(since revision: UUID?, publication: PeerImportPublication) async throws -> PeerLibraryLocalService.AssetUpdate {
+        registerPhotoLibraryObserverIfNeeded()
+        return try await processingWorker.peerLibraryAssets(since: revision, publication: publication)
+    }
+
+    func peerDownloadMatches(_ handles: [String], in view: PeerLibraryCatalog.View) async throws -> Set<String> {
+        try await processingWorker.peerDownloadMatches(handles, in: view)
+    }
+
+    func peerUploadMatches(_ identifiers: [String], in view: PeerLibraryCatalog.View) async throws -> Set<String> {
+        try await processingWorker.peerUploadMatches(identifiers, in: view)
+    }
+
+    nonisolated func resetPeerLibrary() {
+        processingWorker.resetPeerLibrary()
+    }
+
+    nonisolated func localIdentifierForCurrentBytes(_ fingerprint: Data, month: LibraryMonthKey,
+                                                  timeZone: MonthGroupingTimeZonePreference) -> String? {
+        processingWorker.localIdentifierForCurrentBytes(fingerprint, month: month, timeZone: timeZone)
+    }
+
+    func localIdentifiersByMonth(for fingerprints: Set<Data>, timeZone: MonthGroupingTimeZonePreference) async -> [LibraryMonthKey: [Data: String]] {
+        await processingWorker.localIdentifiersByMonth(for: fingerprints, timeZone: timeZone)
     }
 
     func browserLocalSeed(expectedScope: HomeLocalLibraryScope) async -> HomeBrowserLocalSeed? {
@@ -110,11 +165,13 @@ final class HomeIncrementalDataManager: NSObject, PHPhotoLibraryChangeObserver {
     @discardableResult
     func syncRemoteSnapshotOnProcessingQueue(
         state: RemoteLibrarySnapshotState,
-        hasActiveConnection: Bool
+        hasActiveConnection: Bool,
+        peerCatalog: PeerLibraryCatalog? = nil
     ) async -> Set<LibraryMonthKey> {
         await processingWorker.syncRemoteSnapshot(
             state: state,
-            hasActiveConnection: hasActiveConnection
+            hasActiveConnection: hasActiveConnection,
+            peerCatalog: peerCatalog
         )
     }
 
@@ -130,11 +187,13 @@ final class HomeIncrementalDataManager: NSObject, PHPhotoLibraryChangeObserver {
         processingWorker.localAssetIDs(for: month, expectedScope: hooks.currentScope())
     }
 
-    func remoteOnlyItems(for month: LibraryMonthKey) async throws -> [RemoteAlbumItem] {
+    func remoteOnlyItems(for month: LibraryMonthKey, query: HomeRemoteMonthQuery) async throws -> [RemoteAlbumItem] {
+        let scope = hooks.currentScope()
         let months = await refreshLocalIndex(forAssetIDs: [])
         if !months.isEmpty { onMonthsChanged?(months) }
-        guard !needsLocalIndexReload else { throw HomeLocalIndexReadError() }
-        return try await processingWorker.remoteOnlyItems(for: month, expectedScope: hooks.currentScope())
+        guard !needsLocalIndexReload, hooks.currentScope() == scope else { throw HomeLocalIndexReadError() }
+        try Task.checkCancellation()
+        return try await processingWorker.remoteOnlyItems(for: month, expectedScope: scope, query: query)
     }
 
     nonisolated func photoLibraryDidChange(_ changeInstance: PHChange) {
@@ -171,6 +230,7 @@ final class HomeIncrementalDataManager: NSObject, PHPhotoLibraryChangeObserver {
             registerPhotoLibraryObserverIfNeeded()
             fileSizeCoordinator.startFullScan()
         } else {
+            processingWorker.resetPeerLibrary(photoAccessLost: true)
             unregisterPhotoLibraryObserverIfNeeded()
             fileSizeCoordinator.reset()
         }

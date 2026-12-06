@@ -34,6 +34,24 @@ final class AppCacheManagerTests: XCTestCase {
         try? fm.removeItem(at: root)
     }
 
+    func testPeerTemporaryCleanupDoesNotTraverseOtherDirectoriesOrSymlinks() throws {
+        let previous = locations.temporary.appendingPathComponent("PeerLibrary-\(UUID().uuidString)")
+        let unknown = try write(previous, "user-document.mov", bytes: 10)
+        let nested = try write(previous.appendingPathComponent("nested"), "\(UUID().uuidString).mov", bytes: 20)
+        let unrelated = try write(locations.temporary.appendingPathComponent("PeerLibrary-not-a-uuid"), "\(UUID().uuidString).mov", bytes: 30)
+        let outsideDirectory = root.appendingPathComponent("outside")
+        let outside = try write(outsideDirectory, "\(UUID().uuidString).mov", bytes: 40)
+        try fm.createSymbolicLink(at: previous.appendingPathComponent("\(UUID().uuidString).mov"), withDestinationURL: outside)
+        try fm.createSymbolicLink(at: locations.temporary.appendingPathComponent("PeerLibrary-\(UUID().uuidString)"),
+            withDestinationURL: outsideDirectory)
+        let manager = AppCacheManager(locations: locations)
+
+        XCTAssertEqual(manager.usage(for: .temporaryFiles).bytes, 0)
+        XCTAssertEqual(manager.usage(for: .otherData).bytes, 60)
+        XCTAssertTrue(manager.clearFiles(.temporaryFiles))
+        for url in [unknown, nested, unrelated, outside] { XCTAssertTrue(fm.fileExists(atPath: url.path)) }
+    }
+
     func testOnlyUnchangedPreviousLaunchTemporaryFilesCanBeCleared() throws {
         let old = try write(locations.temporary, "restore_\(UUID().uuidString).mov", bytes: 10)
         let changed = try write(locations.temporary, "orig_\(UUID().uuidString).jpg", bytes: 20)

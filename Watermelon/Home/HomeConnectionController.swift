@@ -22,13 +22,37 @@ final class HomeConnectionController {
     private let applicationState: @MainActor () -> UIApplication.State
     private let reloadRemoteIndex: @MainActor (ServerProfileRecord, String) async throws -> Void
     private var remoteReloadWatermark: Date?
+    private(set) var peerConnection: HomePeerConnection? {
+        didSet { updateBrowserPeerState() }
+    }
+    private let browserPeerState = OSAllocatedUnfairLock(initialState: (hasPeer: false, profileKey: String?.none))
     private var connectingProfile: ServerProfileRecord?
+    private struct CredentialPrompt {
+        let id = UUID()
+        let profile: ServerProfileRecord
+
+        func matches(_ live: ServerProfileRecord) -> Bool {
+            live.runtimeConnectionIdentity == profile.runtimeConnectionIdentity &&
+                live.credentialRef == profile.credentialRef && live.storageType == profile.storageType &&
+                live.connectionParams == profile.connectionParams && live.canonicalConnection == profile.canonicalConnection
+        }
+    }
+    private var credentialPrompt: CredentialPrompt?
+    var hasPendingCredentialPrompt: Bool { credentialPrompt != nil }
+    var hasPendingConnectionIntent: Bool {
+        hasPendingCredentialPrompt || connectingProfile != nil || peerConnection?.model.hasPendingConnection == true
+    }
     private var connectTask: Task<Void, Never>?
     private var remoteRefreshTask: Task<Void, Never>?
     private var remoteSnapshotObserverID: UUID?
     private let reconciliationObservers = NotificationObserverBag()
 
     var state: ConnectionState {
+        if let peerConnection {
+            return .peer(.init(id: peerConnection.id, name: peerConnection.name,
+                               isConnected: peerConnection.isConnected, isConnecting: peerConnection.model.hasPendingConnection,
+                               isUploading: peerConnection.isUploading, libraryError: peerConnection.libraryError, profile: peerConnection.profile))
+        }
         if let profile = connectingProfile {
             return .connecting(profile)
         }
@@ -51,11 +75,31 @@ final class HomeConnectionController {
     private var isAutoConnectSuperseded = false
 
     var onStateChanged: (() -> Void)?
+    var onConnectionIntentChanged: (() -> Void)?
     var onProfilesChanged: (() -> Void)?
     var onSyncProgressChanged: (() -> Void)?
-    var onNeedsPasswordPrompt: ((ServerProfileRecord, _ completion: @escaping (String) -> Void) -> Void)?
+    var onNeedsPasswordPrompt: ((ServerProfileRecord, _ completion: @escaping (String?) -> Void) -> Void)?
     var onNeedsSFTPHostKeyTrust: ((ServerProfileRecord, SFTPHostKeyPromptPolicy.Decision, String) async -> Bool)?
     var onConnectFailed: ((ServerProfileRecord, Error) -> Void)?
+    var connectPeer: ((ServerProfileRecord, Bool) async throws -> HomePeerConnection)?
+    var onPeerConnected: ((HomePeerConnection) -> Void)?
+    var retainDisconnectedPeer: () -> Bool = { false }
+
+    func browserProfileKeyProvider() -> @Sendable () -> String? {
+        let peerState = browserPeerState
+        let appSession = dependencies.appSession
+        return {
+            let state = peerState.withLock { $0 }
+            if state.hasPeer { return state.profileKey }
+            return appSession.activeProfile.map(RemoteIndexSyncService.remoteProfileKey)
+        }
+    }
+
+    private func updateBrowserPeerState() {
+        let peer = peerConnection
+        let profileKey = peer?.isConnected == true ? peer?.catalog.owner : nil
+        browserPeerState.withLock { $0 = (hasPeer: peer != nil, profileKey: profileKey) }
+    }
 
     init(
         dependencies: DependencyContainer,
@@ -79,7 +123,10 @@ final class HomeConnectionController {
         for name in [Notification.Name.ExecutionLifecycleDidChange, .RemoteMaintenanceDidChange, .BackgroundBackupRunMarkerDidChange,
                      UIApplication.didBecomeActiveNotification] {
             reconciliationObservers.insert(NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                MainActor.assumeIsolated { self?.refreshRemoteIndexIfNeeded() }
+                MainActor.assumeIsolated {
+                    self?.refreshRemoteIndexIfNeeded()
+                    if name == UIApplication.didBecomeActiveNotification { self?.reconcilePeerConnection() }
+                }
             })
         }
         reconciliationObservers.insert(NotificationCenter.default.addObserver(
@@ -108,6 +155,7 @@ final class HomeConnectionController {
         }
         guard remoteRefreshTask == nil, connectingProfile == nil,
               let profile = dependencies.appSession.activeProfile,
+              profile.resolvedStorageType.supportsRepositoryStorage,
               let credentialPayload = profile.resolvedSessionCredential(from: dependencies.appSession) else { return }
         let marker = Self.latestBackgroundRun(dependencies.databaseManager, profileID: profile.id)
         guard dependencies.backupCoordinator.remoteSnapshotRequiresReconciliation ||
@@ -142,6 +190,18 @@ final class HomeConnectionController {
 
     func loadProfiles() {
         savedProfiles = (try? dependencies.databaseManager.fetchServerProfiles()) ?? []
+        if let prompt = credentialPrompt, !savedProfiles.contains(where: prompt.matches) {
+            clearCredentialPrompt()
+        }
+        if let peer = peerConnection, let id = peer.profile?.id {
+            if let live = savedProfiles.first(where: { $0.id == id }) {
+                peer.profile = live
+            } else {
+                peerConnection = nil
+                peer.close()
+                dependencies.appSession.clear()
+            }
+        }
     }
 
     func connectBrowserLink(
@@ -154,7 +214,8 @@ final class HomeConnectionController {
             completion(.failure(connectionRejection(profile: profile, reason: "runtime_gate")))
             return
         }
-        guard connectingProfile == nil, dependencies.appSession.activeProfile == nil else {
+        guard connectingProfile == nil, credentialPrompt == nil, peerConnection == nil,
+              dependencies.appSession.activeProfile == nil else {
             dependencies.appRuntimeFlags.endEphemeralConnecting(sessionID: sessionID)
             browserLinkLog.error("Home rejected temporary profile because another connection is active")
             completion(.failure(connectionRejection(profile: profile, reason: "connection_already_active")))
@@ -230,13 +291,15 @@ final class HomeConnectionController {
         guard !AppRuntimeFlags.hasActiveShortcutSession,
               applicationState() == .active,
               !dependencies.appRuntimeFlags.isExecuting else { return .deferred }
-        guard connectingProfile == nil, dependencies.appSession.activeProfile == nil else { return .finished }
+        guard !hasPendingConnectionIntent, dependencies.appSession.activeProfile == nil else { return .finished }
 
         let activeID = try? dependencies.databaseManager.activeServerProfileID()
         guard let activeID,
               let profile = savedProfiles.first(where: { $0.id == activeID }) else {
             return .finished
         }
+        if profile.resolvedStorageType == .iosDevice,
+           !dependencies.peerDeviceProfileStore.canAutoConnect(profile) { return .finished }
 
         if profile.storageProfile.requiresStoredCredential {
             guard let password = try? dependencies.keychainService.readPassword(account: profile.credentialRef) else {
@@ -252,7 +315,8 @@ final class HomeConnectionController {
     func promptAndConnect(profile: ServerProfileRecord) {
         isAutoConnectSuperseded = true
         // Re-tapping the profile already connecting is a no-op; tapping a different one supersedes it.
-        guard connectingProfile?.id != profile.id else { return }
+        guard connectingProfile?.id != profile.id, credentialPrompt?.profile.id != profile.id else { return }
+        clearCredentialPrompt()
 
         if !profile.storageProfile.requiresStoredCredential {
             connect(profile: profile, password: "")
@@ -270,13 +334,34 @@ final class HomeConnectionController {
             return
         }
 
-        onNeedsPasswordPrompt?(profile) { [weak self] password in
-            try? self?.dependencies.keychainService.save(password: password, account: profile.credentialRef)
-            self?.connect(profile: profile, password: password)
+        guard let onNeedsPasswordPrompt else { return }
+        let prompt = CredentialPrompt(profile: profile)
+        credentialPrompt = prompt
+        onConnectionIntentChanged?()
+        onNeedsPasswordPrompt(profile) { [weak self] password in
+            guard let self, self.credentialPrompt?.id == prompt.id else { return }
+            self.credentialPrompt = nil
+            defer { self.onConnectionIntentChanged?() }
+            guard let password, let id = profile.id,
+                  let live = try? self.dependencies.databaseManager.fetchServerProfile(id: id),
+                  prompt.matches(live) else { return }
+            if self.connect(profile: live, password: password) {
+                try? self.dependencies.keychainService.save(password: password, account: live.credentialRef)
+            }
         }
     }
 
+    private func clearCredentialPrompt() {
+        guard credentialPrompt != nil else { return }
+        credentialPrompt = nil
+        onConnectionIntentChanged?()
+    }
+
     func disconnect() {
+        clearCredentialPrompt()
+        let peer = peerConnection
+        peerConnection = nil
+        peer?.close()
         isAutoConnectSuperseded = true
         let wasBrowserLink = connectingProfile?.isBrowserLinkProfile == true ||
             dependencies.appSession.activeProfile?.isBrowserLinkProfile == true
@@ -298,6 +383,30 @@ final class HomeConnectionController {
             try? dependencies.databaseManager.setActiveServerProfileID(nil)
         }
         dependencies.appSession.clear()
+        if peer != nil { onStateChanged?() }
+    }
+
+    func adoptPeer(_ connection: HomePeerConnection) {
+        disconnect()
+        peerConnection = connection
+        connection.onStateChanged = { [weak self] in self?.reconcilePeerConnection() }
+        if let profile = connection.profile {
+            try? dependencies.databaseManager.setActiveServerProfileID(profile.id)
+            dependencies.appSession.activate(profile: profile, password: "")
+        }
+        onStateChanged?()
+    }
+
+    func reconcilePeerConnection() {
+        updateBrowserPeerState()
+        guard let peer = peerConnection else { return }
+        if !peer.isConnected, !peer.model.hasPendingConnection,
+           applicationState() == .active, !retainDisconnectedPeer() {
+            peerConnection = nil
+            peer.close()
+            dependencies.appSession.clear()
+        }
+        onStateChanged?()
     }
 
     func disconnectBrowserLink() {
@@ -357,11 +466,18 @@ final class HomeConnectionController {
             }
             return false
         }
+        clearCredentialPrompt()
         // A connect supersedes any in-flight connect (switching off a slow node) and background remote refresh.
         connectTask?.cancel()
         cancelRemoteRefresh()
         remoteReloadWatermark = nil
         connectingProfile = profile
+        if let peer = peerConnection {
+            peerConnection = nil
+            peer.close()
+            try? dependencies.databaseManager.setActiveServerProfileID(nil)
+            dependencies.appSession.clear()
+        }
         progressEpoch &+= 1
         let epoch = progressEpoch
         let sequencer = ProgressSequencer()
@@ -381,6 +497,29 @@ final class HomeConnectionController {
             let diagnostics = RepoFailureDiagnostics()
             var failureStage = "connection.prepare"
             do {
+                if profile.resolvedStorageType == .iosDevice {
+                    guard let connectPeer = self.connectPeer else { throw PeerDiscoveryError.unavailable }
+                    let peer = try await connectPeer(profile, isAutomatic)
+                    guard !Task.isCancelled, self.credentialPrompt == nil,
+                          self.connectingProfile?.id == profile.id, epoch == self.progressEpoch else {
+                        peer.close()
+                        throw CancellationError()
+                    }
+                    let live = peer.profile ?? profile
+                    do { try self.dependencies.databaseManager.setActiveServerProfileID(live.id) }
+                    catch { peer.close(); throw error }
+                    self.peerConnection?.close()
+                    self.peerConnection = peer
+                    peer.onStateChanged = { [weak self] in self?.reconcilePeerConnection() }
+                    self.onPeerConnected?(peer)
+                    self.connectingProfile = nil
+                    self.connectTask = nil
+                    self.dependencies.appRuntimeFlags.endConnecting(profileID: profile.id)
+                    self.dependencies.appSession.activate(profile: live, password: "")
+                    self.clearSyncProgress()
+                    self.onStateChanged?()
+                    return
+                }
                 let prepareStart = CFAbsoluteTimeGetCurrent()
                 let connectionProfile = try await RepoFailureDiagnostics.$current.withValue(diagnostics) {
                     try await RepoFailureDiagnostics.capture(stage: "connection.prepare") {
@@ -495,7 +634,7 @@ final class HomeConnectionController {
 
                 // The failed sync may have reset the shared snapshot cache. If a previous profile is
                 // still active, restore its remote index so Home keeps showing its real library.
-                if let prev = self.dependencies.appSession.activeProfile {
+                if let prev = self.dependencies.appSession.activeProfile, prev.resolvedStorageType.supportsRepositoryStorage {
                     var restored = false
                     if let prevPassword = prev.resolvedSessionCredential(from: self.dependencies.appSession) {
                         restored = (try? await self.dependencies.backupCoordinator.reloadRemoteIndex(

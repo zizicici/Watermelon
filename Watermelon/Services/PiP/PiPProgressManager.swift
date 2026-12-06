@@ -120,19 +120,19 @@ final class PiPProgressManager: NSObject {
         if isActive { pushFrame() }
     }
 
-    func taskDidComplete() {
+    func taskDidComplete(playChime: Bool) {
         progressAccumulator.complete()
-        finishPiP(statusText: String(localized: "pip.status.completed"), tone: .success)
+        finishPiP(statusText: String(localized: "pip.status.completed"), tone: .success, playChime: playChime)
     }
 
     func taskDidFail() {
         progressAccumulator.freeze()
-        finishPiP(statusText: String(localized: "pip.status.failed"), tone: .failure)
+        finishPiP(statusText: String(localized: "pip.status.failed"), tone: .failure, playChime: true)
     }
 
     func taskDidCancel() {
         progressAccumulator.freeze()
-        finishPiP(statusText: String(localized: "pip.status.cancelled"), tone: .neutral)
+        finishPiP(statusText: String(localized: "pip.status.cancelled"), tone: .neutral, playChime: false)
     }
 
     // MARK: - Lifecycle
@@ -167,7 +167,7 @@ final class PiPProgressManager: NSObject {
         }
     }
 
-    private func finishPiP(statusText: String, tone: FinishTone) {
+    private func finishPiP(statusText: String, tone: FinishTone, playChime: Bool) {
         hasActiveTask = false
         needsUserDecision = false
         let wasPreparingAudio = audioPreparationID != nil
@@ -182,9 +182,9 @@ final class PiPProgressManager: NSObject {
             stopAmbientLoop()
             stopRefreshTimer()
             pushFrame()
-            if tone != .neutral { playCompletionChime() }
+            if playChime { playCompletionChime() }
         } else {
-            if tone != .neutral { playCompletionChime() }
+            if playChime { playCompletionChime() }
             tearDown()
         }
     }

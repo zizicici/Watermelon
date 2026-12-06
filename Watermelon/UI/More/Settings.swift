@@ -44,6 +44,52 @@ extension DefaultDeviceMediaScopeSetting: UserDefaultSettable {
     static func getOptions() -> [Self] { allCases }
 }
 
+enum PeerNodeReceivingMode: Int {
+    case disabled = 0
+    case connectable = 1
+    case discoverable = 2
+
+    static var userDefaults: UserDefaults { MoreKit.appGroupUserDefaults ?? .standard }
+
+    private static func key(for method: IOSDeviceConnectionMethod) -> String {
+        switch method {
+        case .bonjour: "com.zizicici.common.settings.BonjourReceivingMode"
+        case .nearby: "com.zizicici.common.settings.WiFiAwareReceivingMode"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .disabled: String(localized: "settings.common.disable")
+        case .connectable: String(localized: "peer.receiving.connectable")
+        case .discoverable: String(localized: "peer.receiving.discoverable")
+        }
+    }
+
+    static func options(for method: IOSDeviceConnectionMethod) -> [Self] {
+        method == .bonjour ? [.discoverable, .connectable, .disabled] : [.connectable, .disabled]
+    }
+
+    static func load(for method: IOSDeviceConnectionMethod, from preferences: UserDefaults) -> Self {
+        guard let raw = preferences.object(forKey: key(for: method)) as? Int,
+              let mode = Self(rawValue: raw), options(for: method).contains(mode) else { return .disabled }
+        return mode
+    }
+
+    static func load(from preferences: UserDefaults) -> [IOSDeviceConnectionMethod: Self] {
+        var enabled: [IOSDeviceConnectionMethod: Self] = [:]
+        for method in [IOSDeviceConnectionMethod.bonjour, .nearby] {
+            let mode = load(for: method, from: preferences)
+            if mode != .disabled { enabled[method] = mode }
+        }
+        return enabled
+    }
+
+    func save(for method: IOSDeviceConnectionMethod, in preferences: UserDefaults) {
+        preferences.set(rawValue, forKey: Self.key(for: method))
+    }
+}
+
 // MARK: - BackupWorkerCountMode
 
 enum BackupWorkerCountMode: Int, CaseIterable, Codable {

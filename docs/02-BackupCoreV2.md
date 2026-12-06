@@ -213,8 +213,9 @@ SMB / WebDAV / S3 / SFTP / OneDrive / Dropbox / Google Drive / BrowserLink 走 `
 3. 回调内部执行：
    - 标记该月上传已完成（`uploadDone`）
    - 进入 `DownloadMonthGate` 的 FIFO 队列，一次只允许一个月份进入下载流程；入队顺序由上传完成顺序决定
-   - 获得许可后执行 `syncRemoteDataAndWait()`（驱动 `BackupCoordinator` 重新拉取最新远端快照）
+   - 获得许可后执行 `syncRemoteDataAndWait()`，让 Home 的索引追上已确认的共享快照
    - 刷新该月相关本地索引
+   - 校验远端月份 manifest
    - 取出该月 `remoteOnlyItems`
    - 交给 `DownloadWorkflowHelper.downloadItems(...)`
 4. 下载成功后再把该月标记为 `completed`
@@ -228,13 +229,11 @@ SMB / WebDAV / S3 / SFTP / OneDrive / Dropbox / Google Drive / BrowserLink 走 `
 
 上传阶段结束后，`HomeExecutionCoordinator.runDownloadPhase()` 只处理仍未终态的下载月份：
 
-1. 先同步一次远端快照
+1. 先让 Home 的索引追上已确认的共享快照
 2. 如该月存在本地 asset，则刷新本地索引
-3. 读取 `remoteOnlyItems(month)`
+3. 校验远端月份 manifest，再读取 `remoteOnlyItems(month)`
 4. `DownloadWorkflowHelper.downloadItems(...)`
-5. 每个 item 成功后：
-   - `writeHashIndex(...)`
-   - 本地索引刷新按 200 ms 合并资产 ID；月份返回前立即刷新余项，包含暂停、停止和失败路径
+5. 成功还原的资产经校验写入本地索引，Home 通过数据库事务通知更新月份统计
 
 纯下载和同步补下载统一使用月内预取流水线：
 
@@ -254,16 +253,16 @@ SMB / WebDAV / S3 / SFTP / OneDrive / Dropbox / Google Drive / BrowserLink 走 `
 ### 上传阶段
 
 1. `BackupSessionAsyncBridge` 把 started/completed months 和 `processedCountByMonth` 回传给 `HomeExecutionSession`
-2. `HomeExecutionCoordinator` 以 `2s` 节流触发远端同步
-3. 首页箭头百分比取：
-   - `sessionPercent`
-   - 基线进度（`HomeIncrementalDataManager.matchedCount(for:)` / `HomeLocalIndexEngine` 月级 `backedUpCount`，按 fingerprint 匹配本地和远端）
-   - 二者中的较大值，保证不回退
+2. `HomeRefreshScheduler` 按 1 秒窗口合并普通存储的远端提交和上传预览变更。可写 manifest 的预览摘要用于右栏数量和体积，已确认 manifest 进入共享快照。设备节点按图库变化发出目录失效通知，客户端按 1 秒窗口合并自动拉取。
+3. 首页月份箭头从已确认月份行读取资产数和 `backedUpCount` 计算基线，再结合本次任务的已处理数量。普通上传进行中取基线和本次处理比例中的较大值，设备上传可用本次传输进度。
+4. 底部操作栏使用本次任务的阶段和状态文字，速度和预计时间由执行详情读取传输统计。
 
 ### 下载阶段
 
-1. 纯下载和 sync 月份下载阶段都以 `matchedCount`（本地月聚合中的 `backedUpCount`）为准
-2. 每个 item 成功后立即记录恢复结果，本地索引刷新按 200 ms 合并资产 ID，百分比随刷新逐步前进；暂停、停止、失败和月份结束时立即刷新余项，并等待刷新完成
+1. 纯下载和 sync 月份的下载箭头使用已确认月份行的 `backedUpCount` 作为基线，并读取执行会话已记录的本次进度。
+2. 恢复服务逐项持久化已校验的本地索引，执行会话记录已恢复资源。Home 按 200 ms 窗口合并索引事务通知，追赶已提交的变化。
+
+各消费点的读取约定见 [Home 与媒体浏览器的数据源](01-Architecture.md#home-与媒体浏览器的数据源)。
 
 ### 还原资源与身份
 
@@ -348,7 +347,7 @@ SMB / WebDAV / S3 / SFTP / OneDrive / Dropbox / Google Drive / BrowserLink 走 `
 1. 本地索引离线预检查 worker：`2`
 2. iCloud recovery 预检查 worker：`1`
 3. 上传 iCloud 趟 worker：`1`（`BackupParallelExecutor.iCloudPassWorkerCount`）
-4. Home 侧远端同步节流：`2s`
+4. Home 侧远端展示变更合并窗口为 `1s`
 5. month seed 内存阈值：`120_000` 条目
 6. 并行执行的 PHAsset 批大小：`500`
 7. 小文件碰撞校验阈值：`5 * 1024 * 1024`（`smallFileThresholdBytes`）

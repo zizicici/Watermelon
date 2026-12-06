@@ -16,6 +16,7 @@ final class LocalIndexChangePublisher: @unchecked Sendable {
     private let lock = NSLock()
     private var revision: UInt64 = 0
     private var historyFloor: UInt64 = 0
+    private var bulkInvalidationRevision: UInt64 = 0
     private var assetRevisions: [String: UInt64] = [:]
     private static let historyLimit = 8_192
     private let observer: Observer
@@ -27,6 +28,7 @@ final class LocalIndexChangePublisher: @unchecked Sendable {
     }
 
     var currentRevision: UInt64 { lock.withLock { revision } }
+    var lastBulkInvalidationRevision: UInt64 { lock.withLock { bulkInvalidationRevision } }
 
     func delta(since baseRevision: UInt64) -> Delta {
         lock.withLock {
@@ -68,6 +70,7 @@ final class LocalIndexChangePublisher: @unchecked Sendable {
             case .touched, .bulkInvalidation:
                 assetRevisions.removeAll()
                 historyFloor = revision
+                bulkInvalidationRevision = revision
             }
         }
         changes.publish()

@@ -136,7 +136,7 @@ final class ProfileReachabilityService: @unchecked Sendable {
         stateQueue.async { [weak self] in
             guard let self else { return }
             var nextProfilesByID: [Int64: ServerProfileRecord] = [:]
-            for profile in profiles {
+            for profile in profiles where profile.resolvedStorageType.supportsRepositoryStorage {
                 guard let id = profile.id else { continue }
                 nextProfilesByID[id] = profile
             }
@@ -272,6 +272,9 @@ final class ProfileReachabilityService: @unchecked Sendable {
 
     static func probeSignature(of profile: ServerProfileRecord) -> ProbeSignature {
         switch profile.resolvedStorageType {
+        case .iosDevice:
+            return ProbeSignature(storageType: .iosDevice, host: "", port: 0,
+                                  endpoint: profile.iosDeviceParams?.locator ?? "", bookmark: nil)
         case .smb:
             return ProbeSignature(
                 storageType: .smb,
@@ -344,6 +347,8 @@ final class ProfileReachabilityService: @unchecked Sendable {
         externalBookmark: Data?
     ) async -> Reachability {
         switch profile.resolvedStorageType {
+        case .iosDevice:
+            return .unknown
         case .smb:
             guard let host = operationalProbeHost(for: profile) else { return .unreachable }
             let port = SMBEndpoint.effectivePort(profile.port)
@@ -376,7 +381,7 @@ final class ProfileReachabilityService: @unchecked Sendable {
             return RemoteHostEndpoint.socketHost(profile.host, strippingSMBScheme: true)
         case .sftp:
             return RemoteHostEndpoint.socketHost(profile.host)
-        case .webdav, .s3, .externalVolume, .onedrive, .dropbox, .googleDrive:
+        case .webdav, .s3, .externalVolume, .onedrive, .dropbox, .googleDrive, .iosDevice:
             return nil
         }
     }

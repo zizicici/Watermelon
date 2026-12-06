@@ -10,9 +10,10 @@ final class HomeFileSizeScanCoordinator {
         let months: () async -> [LibraryMonthKey]
         let loadSizes: () async -> [String: AssetSizeSnapshot]
         let scan: (LibraryMonthKey, [String: AssetSizeSnapshot]) async -> [AssetSizeUpdate]
-        let persist: ([AssetSizeUpdate]) async -> Void
+        let persist: ([AssetSizeUpdate]) async throws -> Void
     }
 
+    nonisolated let persistedSizeChanges = ChangeSignal<[AssetSizeUpdate]>()
     private let hooks: Hooks
     private var isActive: Bool
     private var needsFullScan = false
@@ -33,9 +34,8 @@ final class HomeFileSizeScanCoordinator {
             },
             scan: { await worker.updateFileSize(for: $0, sizeCache: $1) },
             persist: { entries in
-                await Task.detached(priority: .utility) {
-                    do { try repository.upsertAssetSizes(entries) }
-                    catch { fileSizeScanLog.error("[HomeData] upsertAssetSizes failed: \(String(describing: error))") }
+                try await Task.detached(priority: .utility) {
+                    try repository.upsertAssetSizes(entries)
                 }.value
             }
         ))
@@ -127,7 +127,7 @@ final class HomeFileSizeScanCoordinator {
                 updates.append(contentsOf: computed)
                 pendingNotifications.insert(month)
                 if updates.count >= 200 {
-                    await hooks.persist(updates)
+                    await persist(updates)
                     updates.removeAll(keepingCapacity: true)
                     guard revision == self.revision else { break }
                 }
@@ -138,8 +138,19 @@ final class HomeFileSizeScanCoordinator {
                 await Task.yield()
             }
         }
-        if loadedRevision == revision, !updates.isEmpty { await hooks.persist(updates) }
+        if loadedRevision == revision, !updates.isEmpty {
+            await persist(updates)
+        }
         flushNotifications()
+    }
+
+    private func persist(_ updates: [AssetSizeUpdate]) async {
+        do {
+            try await hooks.persist(updates)
+            persistedSizeChanges.publish(updates)
+        } catch {
+            fileSizeScanLog.error("[HomeData] upsertAssetSizes failed: \(String(describing: error))")
+        }
     }
 
     private func flushNotifications() {

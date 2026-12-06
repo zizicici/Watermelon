@@ -138,9 +138,11 @@ final class MediaBrowserViewerStateTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(source.loadCount, initialLoads + 1)
         XCTAssertEqual(actionTitles(in: bar), readOnlyTitles)
 
+        let loadsBeforeRelease = source.loadCount
         runtime.exitExecution(try XCTUnwrap(claim))
         claim = nil
-        try await waitUntil { self.hasDeleteButton(in: bar) }
+        // Buttons update before the execution-release refresh has drained.
+        try await waitUntil { self.hasDeleteButton(in: bar) && source.loadCount > loadsBeforeRelease }
         let finalLoads = source.loadCount
         try await Task.sleep(for: .milliseconds(350))
         XCTAssertEqual(source.loadCount, finalLoads)

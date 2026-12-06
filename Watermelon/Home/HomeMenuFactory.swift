@@ -10,6 +10,7 @@ enum NewStorageDestination: Hashable {
     case onedrive
     case dropbox
     case googleDrive
+    case iosDevice(IOSDeviceConnectionMethod, pairedID: String? = nil)
 }
 
 enum InboxTransferDestination {
@@ -32,6 +33,7 @@ struct HomeMenuFactory {
         var scrollToMonth: (LibraryMonthKey) -> Void
         var openLocalIndex: () -> Void
         var openDuplicates: () -> Void
+        var waitForNearbyPairing: () -> Void
     }
 
     private static let monthFormatter: DateFormatter = {
@@ -96,13 +98,15 @@ struct HomeMenuFactory {
     }
 
     func buildDestination() -> UIMenu {
-        let activeProfile = store.connectionState.isConnected ? store.connectionState.activeProfile : nil
+        let peer = store.connectionController.peerConnection
+        let activeProfile = peer?.profile ?? (store.connectionState.isConnected ? store.connectionState.activeProfile : nil)
+        let hasCurrentNode = activeProfile != nil || peer != nil
         let busyAttributes: UIMenuElement.Attributes = store.canInteractWithRemoteNode ? [] : .disabled
         let linkAttributes: UIMenuElement.Attributes = store.canInteractWithRemoteNode &&
-            !store.connectionState.isConnecting && !store.connectionState.isConnected ? [] : .disabled
+            !store.connectionController.hasPendingConnectionIntent && !store.connectionState.isConnected ? [] : .disabled
 
         var connectionChildren: [UIMenuElement] = []
-        if let activeProfile {
+        if hasCurrentNode {
             let disconnectAction = UIAction(
                 title: String(localized: "home.menu.disconnect"),
                 image: UIImage(systemName: "xmark.circle"),
@@ -110,9 +114,7 @@ struct HomeMenuFactory {
             ) { [store] _ in
                 store.disconnect()
             }
-            if activeProfile.isBrowserLinkProfile {
-                connectionChildren.append(disconnectAction)
-            } else {
+            if let activeProfile, !activeProfile.isBrowserLinkProfile {
                 let currentProfileAction = UIAction(
                     title: String(localized: "home.menu.configureCurrentNode"),
                     image: UIImage(systemName: "slider.horizontal.3"),
@@ -121,7 +123,7 @@ struct HomeMenuFactory {
                     hooks.openCurrentProfileSettings()
                 }
                 connectionChildren.append(contentsOf: [currentProfileAction, disconnectAction])
-            }
+            } else { connectionChildren.append(disconnectAction) }
         } else {
             connectionChildren.append(contentsOf: buildProfileSwitchSections(
                 excluding: activeProfile,
@@ -133,18 +135,18 @@ struct HomeMenuFactory {
             $0.isBrowserLinkProfile
                 ? "\($0.name)\n\(String(localized: "link.node.backupToComputer"))"
                 : "\($0.name)\n\($0.storageProfile.displaySubtitle)"
-        } ?? String(localized: "home.overlay.connectNode")
+        } ?? peer?.name ?? String(localized: "home.overlay.connectNode")
         let connectionImage: UIImage? = if let activeProfile {
             activeProfile.isBrowserLinkProfile
                 ? UIImage(systemName: "desktopcomputer")
                 : StorageNodeIcon.image(for: activeProfile.storageProfile.storageType)
         } else {
-            UIImage(systemName: "link")
+            peer == nil ? UIImage(systemName: "link") : StorageNodeIcon.image(for: .iosDevice)
         }
         let connectionMenu = UIMenu(
             title: connectionTitle,
             image: connectionImage,
-            options: activeProfile == nil ? [] : .displayInline,
+            options: hasCurrentNode ? .displayInline : [],
             children: connectionChildren
         )
 
@@ -153,7 +155,13 @@ struct HomeMenuFactory {
             options: .displayInline,
             children: [makeAddStorageMenu(), makeManageProfilesAction()]
         )
-        var connectionSectionChildren: [UIMenuElement] = [connectionMenu]
+        let service = store.peerDeviceService
+        let groups = [IOSDeviceConnectionMethod.bonjour, .nearby].map { method in
+            receivingModeMenu(for: method, service: service)
+        }
+        let discoveryMenu = UIMenu(title: String(localized: "peer.discovery.setting"),
+            image: UIImage(systemName: "antenna.radiowaves.left.and.right"), children: groups)
+        var connectionSectionChildren: [UIMenuElement] = [connectionMenu, discoveryMenu]
         if !store.connectionState.isConnected {
             let browserLinkAction = UIAction(
                 title: String(localized: "link.node.backupToComputer"),
@@ -165,7 +173,7 @@ struct HomeMenuFactory {
             }
             connectionSectionChildren.append(browserLinkAction)
         }
-        if let activeProfile, !activeProfile.isBrowserLinkProfile, let switchNodeMenu = buildSwitchNode() {
+        if hasCurrentNode, activeProfile?.isBrowserLinkProfile != true, let switchNodeMenu = buildSwitchNode() {
             connectionSectionChildren.append(switchNodeMenu)
         }
         let connectionSection = UIMenu(title: "", options: .displayInline, children: connectionSectionChildren)
@@ -176,11 +184,11 @@ struct HomeMenuFactory {
     func buildInboxTransferDestination(
         onSelect: @escaping (InboxTransferDestination) -> Void
     ) -> UIMenu {
-        let canChoose = store.canInteractWithRemoteNode && !store.connectionState.isConnecting
+        let canChoose = store.canInteractWithRemoteNode && !store.connectionController.hasPendingConnectionIntent
         let attributes: UIMenuElement.Attributes = canChoose ? [] : .disabled
         let activeProfile = store.connectionState.isConnected ? store.connectionState.activeProfile : nil
-        var profiles = store.savedProfiles
-        if let activeProfile,
+        var profiles = store.savedProfiles.filter { $0.resolvedStorageType.supportsRepositoryStorage }
+        if let activeProfile, activeProfile.resolvedStorageType.supportsRepositoryStorage,
            !profiles.contains(where: { $0.runtimeConnectionIdentity == activeProfile.runtimeConnectionIdentity }) {
             profiles.insert(activeProfile, at: 0)
         }
@@ -301,10 +309,15 @@ struct HomeMenuFactory {
     }
 
     private func makeAddStorageMenu() -> UIMenu {
-        UIMenu(
+        let children = StorageType.nodeTypeDisplayOrder.map {
+            Self.makeAddStorageElement(for: $0, nearbyAvailable: store.peerDeviceService.canPickNearbyDevice,
+                unaddedNearby: { [store] in store.peerDeviceService.unaddedNearbyDevices(among: store.savedProfiles) },
+                open: hooks.openNewStorageFlow)
+        }
+        return UIMenu(
             title: String(localized: "home.menu.addStorage"),
             image: UIImage(systemName: "plus.circle"),
-            children: StorageType.nodeTypeDisplayOrder.map { makeAddStorageElement(for: $0) }
+            children: children
         )
     }
 
@@ -315,76 +328,74 @@ struct HomeMenuFactory {
         UIMenu(
             title: String(localized: "home.menu.addStorage"),
             image: UIImage(systemName: "plus.circle"),
-            children: StorageType.nodeTypeDisplayOrder.reversed().map { type in
-                if type == .smb {
-                    return UIMenu(
-                        title: type.sectionHeaderText,
-                        image: StorageNodeIcon.image(for: type),
-                        children: [
-                            UIAction(title: String(localized: "home.menu.smbManual"), attributes: attributes) { _ in
-                                onSelect(.newStorage(.smb))
-                            },
-                            UIAction(
-                                title: String(localized: "home.menu.smbDiscovery"),
-                                image: UIImage(systemName: "bonjour"),
-                                attributes: attributes
-                            ) { _ in
-                                onSelect(.newStorage(.smbDiscovery))
-                            },
-                        ]
-                    )
-                }
-
-                let destination: NewStorageDestination = switch type {
-                case .externalVolume: .externalVolume
-                case .webdav: .webdav
-                case .s3: .s3
-                case .sftp: .sftp
-                case .onedrive: .onedrive
-                case .dropbox: .dropbox
-                case .googleDrive: .googleDrive
-                case .smb: preconditionFailure()
-                }
-                return UIAction(
-                    title: type.sectionHeaderText,
-                    image: StorageNodeIcon.image(for: type),
-                    attributes: attributes
-                ) { _ in
+            children: StorageType.repositoryStorageTypes.reversed().map { type in
+                Self.makeAddStorageElement(for: type, nearbyAvailable: false, attributes: attributes) { destination in
                     onSelect(.newStorage(destination))
                 }
             }
         )
     }
 
-    private func makeAddStorageElement(for type: StorageType) -> UIMenuElement {
-        if type == .smb {
-            return UIMenu(
-                title: type.sectionHeaderText,
-                image: StorageNodeIcon.image(for: type),
-                children: [
-                    UIAction(title: String(localized: "home.menu.smbManual")) { [hooks] _ in
-                        hooks.openNewStorageFlow(.smb)
-                    },
-                    UIAction(title: String(localized: "home.menu.smbDiscovery"), image: UIImage(systemName: "bonjour")) { [hooks] _ in
-                        hooks.openNewStorageFlow(.smbDiscovery)
-                    }
-                ]
-            )
+    private func receivingModeMenu(for method: IOSDeviceConnectionMethod, service: PeerDeviceNodeService) -> UIMenu {
+        let supported = method == .bonjour || service.supportsNearbyReceiving
+        var actions = PeerNodeReceivingMode.options(for: method).map { mode in
+            UIAction(title: mode.title, attributes: supported || mode == .disabled ? [] : .disabled,
+                state: service.receivingMode(for: method) == mode ? .on : .off) { _ in
+                service.setReceivingMode(mode, for: method)
+            }
         }
+        if method == .nearby {
+            actions.append(UIAction(title: String(localized: "peer.pair.host"), image: UIImage(systemName: "link"),
+                attributes: service.canShowNearbyPairing ? [] : .disabled) { [hooks] _ in
+                hooks.waitForNearbyPairing()
+            })
+        }
+        return UIMenu(title: method.technologyName, options: .displayInline, children: actions)
+    }
 
-        let destination: NewStorageDestination = switch type {
-        case .externalVolume: .externalVolume
-        case .webdav: .webdav
-        case .s3: .s3
-        case .sftp: .sftp
-        case .onedrive: .onedrive
-        case .dropbox: .dropbox
-        case .googleDrive: .googleDrive
-        case .smb: preconditionFailure()
+    static func makeAddStorageElement(for type: StorageType, nearbyAvailable: Bool,
+                                      unaddedNearby: (() -> [PeerDiscoveredDevice])? = nil,
+                                      attributes: UIMenuElement.Attributes = [],
+                                      open: @escaping (NewStorageDestination) -> Void) -> UIMenuElement {
+        let image = StorageNodeIcon.image(for: type)
+        let destination: NewStorageDestination
+        switch type {
+        case .smb:
+            return UIMenu(title: type.sectionHeaderText, image: image, children: [
+                UIAction(title: String(localized: "home.menu.smbManual"), attributes: attributes) { _ in open(.smb) },
+                UIAction(title: String(localized: "home.menu.smbDiscovery"), image: UIImage(systemName: "bonjour"),
+                         attributes: attributes) { _ in open(.smbDiscovery) }
+            ])
+        case .iosDevice:
+            let bonjour = IOSDeviceConnectionMethod.bonjour, nearby = IOSDeviceConnectionMethod.nearby
+            let lan = UIAction(title: bonjour.title, subtitle: bonjour.technologyName, attributes: attributes) { _ in open(.iosDevice(.bonjour)) }
+            let pair = UIAction(title: nearby.title, subtitle: nearby.technologyName,
+                attributes: nearbyAvailable ? attributes : .disabled) { _ in open(.iosDevice(.nearby)) }
+            guard nearbyAvailable, let unaddedNearby else {
+                return UIMenu(title: type.sectionHeaderText, image: image, children: [lan, pair])
+            }
+            let choices = UIDeferredMenuElement.uncached { completion in
+                let devices = unaddedNearby()
+                guard !devices.isEmpty else { completion([pair]); return }
+                var actions = devices.map { device in
+                    UIAction(title: device.name, attributes: attributes) { _ in open(.iosDevice(.nearby, pairedID: device.id)) }
+                }
+                actions.append(UIAction(title: String(localized: "peer.pair.host"), image: UIImage(systemName: "link"),
+                    attributes: attributes) { _ in open(.iosDevice(.nearby)) })
+                let menu = UIMenu(title: nearby.title, children: actions)
+                menu.subtitle = nearby.technologyName
+                completion([menu])
+            }
+            return UIMenu(title: type.sectionHeaderText, image: image, children: [lan, choices])
+        case .externalVolume: destination = .externalVolume
+        case .webdav: destination = .webdav
+        case .s3: destination = .s3
+        case .sftp: destination = .sftp
+        case .onedrive: destination = .onedrive
+        case .dropbox: destination = .dropbox
+        case .googleDrive: destination = .googleDrive
         }
-        return UIAction(title: type.sectionHeaderText, image: StorageNodeIcon.image(for: type)) { [hooks] _ in
-            hooks.openNewStorageFlow(destination)
-        }
+        return UIAction(title: type.sectionHeaderText, image: image, attributes: attributes) { _ in open(destination) }
     }
 
     private func makeManageProfilesAction() -> UIAction {

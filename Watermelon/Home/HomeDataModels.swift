@@ -2,13 +2,14 @@ import UIKit
 
 // MARK: - Month Summary
 
-struct HomeMonthSummary {
+struct HomeMonthSummary: Equatable {
     let month: LibraryMonthKey
     let assetCount: Int
     let photoCount: Int
     let videoCount: Int
     let backedUpCount: Int?
     let totalSizeBytes: Int64?
+    var uniqueAssetCount: Int? = nil
 
     var monthTitle: String {
         guard let date = Calendar.current.date(from: DateComponents(year: 2000, month: month.month)) else {

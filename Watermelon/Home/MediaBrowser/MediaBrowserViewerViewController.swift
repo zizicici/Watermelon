@@ -388,6 +388,7 @@ final class MediaBrowserViewerViewController: UIViewController {
             guard runner.canRun(kind) else { return false }
             switch kind {
             case .deleteRemote:
+                if let canDelete = runner.canDeletePeerItem(item) { return canDelete }
                 guard item.isRemoteDeletable, let fingerprint = item.fingerprint else { return false }
                 return presenceIndex.isOnRemote(fingerprint)
             case .deleteLocal: return item.isDeviceDeletable
@@ -395,14 +396,16 @@ final class MediaBrowserViewerViewController: UIViewController {
             // rule) — a record degraded to config-only / phantom / all-missing under an open viewer stops
             // advertising a Download that would resolve to nothing. Delete Remote stays for cleanup.
             case .download:
-                return runner.isRemoteReachable && (remoteVerdict?.isBackedUp == true)
+                return runner.isRemoteReachable && (runner.containsRemoteItem(item) || remoteVerdict?.isBackedUp == true)
             // Also require authoritative presence: during an A→B switch the shared snapshot is tagged B while the
             // session is still A (or B just activated but hasn't reprojected), so an item transiently reads
             // `.localOnly` though it may already be backed up — don't advertise Upload for it in that window.
             case .upload:
                 return item.localIdentifier != nil &&
                     runner.isRemoteReachable &&
-                    remoteVerdict == .absent
+                    (runner.usesRemoteLibraryOperations
+                        ? presenceIndex.isRemotePresenceAuthoritative && !runner.containsRemoteItem(item)
+                        : remoteVerdict == .absent)
             case .share: return true
             }
         }

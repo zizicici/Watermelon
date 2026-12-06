@@ -324,9 +324,10 @@ struct BackupParallelExecutor: Sendable {
         monthPlan: MonthWorkItem,
         workerID: Int,
         monthText: String,
+        uploadMonthSummary: BackupUploadMonthSummary? = nil,
         updatedAt: Date = Date()
     ) {
-        eventStream.emit(.progress(Self.progressForMonthPlan(
+        var progress = Self.progressForMonthPlan(
             state: state,
             result: result,
             position: position,
@@ -336,7 +337,9 @@ struct BackupParallelExecutor: Sendable {
             workerID: workerID,
             monthText: monthText,
             updatedAt: updatedAt
-        )))
+        )
+        progress.uploadMonthSummary = uploadMonthSummary
+        eventStream.emit(.progress(progress))
     }
 
     private static func failureProgressForMonthPlan(
@@ -937,7 +940,8 @@ struct BackupParallelExecutor: Sendable {
                             // reclaims corrupt it). The session's refresh task is the sole lock writer.
                             assertOwnership: writeMode.ownershipGates,
                             liteMonthsListing: writeMode.liteMonthsListing,
-                            snapshotObserver: remoteSnapshotCache.snapshotObserver(profileKey: RemoteIndexSyncService.remoteProfileKey(profile))
+                            snapshotObserver: remoteSnapshotCache.snapshotObserver(profileKey: RemoteIndexSyncService.remoteProfileKey(profile)),
+                            reportsUploadMonthSummaries: eventStream.reportsUploadMonthSummaries
                         )
                         loadedMonthStore = store
                     } catch {
@@ -1028,6 +1032,7 @@ struct BackupParallelExecutor: Sendable {
                 // Background bounds the at-risk window: checkpoint-flush every N uploads so a BG-task expiration
                 // (cancel + short grace window) never strands a whole large month's manifest. nil = foreground.
                 var uploadsSinceIncrementalFlush = 0
+                var lastReportedUploadSummary: BackupUploadMonthSummary?
 
                 var monthDeferredAssetIDs = Set<String>()
                 var skippedMonthShortCircuit = false
@@ -1363,8 +1368,13 @@ struct BackupParallelExecutor: Sendable {
                             continue
                         }
 
+                        var uploadMonthSummary: BackupUploadMonthSummary?
                         if Self.resultDirtiedMonthManifest(status: result.status, reason: result.reason) {
                             monthDirtyAssetIDs.insert(asset.localIdentifier)
+                            if let summary = monthStore.uploadMonthSummary, summary != lastReportedUploadSummary {
+                                uploadMonthSummary = summary
+                                lastReportedUploadSummary = summary
+                            }
                         }
 
                         let progressState = await aggregator.record(result: result)
@@ -1398,7 +1408,8 @@ struct BackupParallelExecutor: Sendable {
                             resourceDate: asset.creationDate,
                             monthPlan: monthPlan,
                             workerID: workerID + 1,
-                            monthText: monthKey.text
+                            monthText: monthKey.text,
+                            uploadMonthSummary: uploadMonthSummary
                         )
                         if let timingSummary = progressState.timingSummary {
                             eventStream.emitLog(timingSummary, level: .debug)

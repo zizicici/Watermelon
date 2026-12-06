@@ -85,7 +85,7 @@ final class BackupRunDriver {
 
         activeRunToken &+= 1
         let runToken = activeRunToken
-        let eventStream = BackupEventStream()
+        let eventStream = BackupEventStream(reportsUploadMonthSummaries: configuration.reportsUploadMonthSummaries)
         activeEventStream = eventStream
         activeRunControl = terminationControl
         activeRunConfiguration = configuration

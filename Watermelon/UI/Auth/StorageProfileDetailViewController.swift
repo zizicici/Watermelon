@@ -9,8 +9,9 @@ enum StorageProfileConnectionEditorFactory {
         shouldPopToRootOnSave: Bool,
         onExternalPersistedWhileInactive: @escaping (ServerProfileRecord) -> Void,
         onSaved: @escaping (ServerProfileRecord, String) -> Void
-    ) -> UIViewController {
+    ) -> UIViewController? {
         switch profile.resolvedStorageType {
+        case .iosDevice: return nil
         case .smb:
             let draft = SMBServerLoginDraft(
                 name: profile.name,
@@ -249,36 +250,28 @@ final class StorageProfileDetailViewController: UIViewController {
         sections.append(SectionLayout(
             id: .name,
             rows: [makeNameRow()],
-            footer: nil
+            footer: profile.iosDeviceParams?.method.technologyName
         ))
-        sections.append(SectionLayout(
-            id: .editConnection,
-            rows: [makeEditConnectionRow()],
-            footer: profile.storageProfile.displaySubtitle
-        ))
-        var backupRows = [makeDataSourceRow(), makeUploadConcurrencyRow()]
-        if profile.resolvedStorageType != .externalVolume {
-            backupRows.append(makeBackgroundBackupRow())
-        }
-        backupRows.append(makeRemoteThumbnailsRow())
-        sections.append(SectionLayout(
-            id: .backupMode,
-            rows: backupRows,
-            footer: nil
-        ))
-
-        sections.append(SectionLayout(
-            id: .remoteOverview,
-            rows: makeRemoteOverviewRows(),
-            footer: nil
-        ))
-
-        if dependencies.appSession.activeProfile?.id == profile.id {
+        if profile.supportsRepositoryStorage {
             sections.append(SectionLayout(
-                id: .leftoverCleanup,
-                rows: [makeLeftoverCleanupRow()],
-                footer: String(localized: "storage.detail.leftover.footer")
+                id: .editConnection,
+                rows: [makeEditConnectionRow()],
+                footer: profile.storageProfile.displaySubtitle
             ))
+        }
+        var backupRows = [makeDataSourceRow()]
+        if profile.supportsRepositoryStorage {
+            backupRows.append(makeUploadConcurrencyRow())
+            if profile.resolvedStorageType != .externalVolume { backupRows.append(makeBackgroundBackupRow()) }
+            backupRows.append(makeRemoteThumbnailsRow())
+        }
+        sections.append(SectionLayout(id: .backupMode, rows: backupRows, footer: nil))
+        if profile.supportsRepositoryStorage {
+            sections.append(SectionLayout(id: .remoteOverview, rows: makeRemoteOverviewRows(), footer: nil))
+            if dependencies.appSession.activeProfile?.id == profile.id {
+                sections.append(SectionLayout(id: .leftoverCleanup, rows: [makeLeftoverCleanupRow()],
+                    footer: String(localized: "storage.detail.leftover.footer")))
+            }
         }
 
         sections.append(SectionLayout(
@@ -822,7 +815,7 @@ final class StorageProfileDetailViewController: UIViewController {
         ) { [weak self] savedProfile, password in
             self?.handleConnectionEdited(savedProfile: savedProfile, password: password)
         }
-        navigationController?.pushViewController(editor, animated: true)
+        if let editor { navigationController?.pushViewController(editor, animated: true) }
     }
 
     private func handleConnectionEdited(savedProfile: ServerProfileRecord, password: String) {
@@ -856,24 +849,29 @@ final class StorageProfileDetailViewController: UIViewController {
         guard let id = profile.id else { return }
         guard !rejectIfProfileMutationBlocked() else { return }
         do {
-            guard let _ = try dependencies.appRuntimeFlags.withProfileMutationLease(
-                profileID: id,
-                {
-                    guard let liveProfile = try dependencies.databaseManager.fetchServerProfile(id: id) else {
-                        throw RemoteStorageClientError.invalidConfiguration
+            if profile.resolvedStorageType == .iosDevice {
+                try dependencies.peerDeviceProfileStore.forget(profile)
+                if dependencies.appSession.activeProfile?.id == id { dependencies.appSession.clear() }
+            } else {
+                guard let _ = try dependencies.appRuntimeFlags.withProfileMutationLease(
+                    profileID: id,
+                    {
+                        guard let liveProfile = try dependencies.databaseManager.fetchServerProfile(id: id) else {
+                            throw RemoteStorageClientError.invalidConfiguration
+                        }
+                        try dependencies.databaseManager.deleteServerProfile(id: id)
+                        StorageProfilePersistence.cleanupCredentialsAfterProfileDeletion(
+                            dependencies: dependencies,
+                            profile: liveProfile
+                        )
+                        if dependencies.appSession.activeProfile?.id == id {
+                            dependencies.appSession.clear()
+                        }
                     }
-                    try dependencies.databaseManager.deleteServerProfile(id: id)
-                    StorageProfilePersistence.cleanupCredentialsAfterProfileDeletion(
-                        dependencies: dependencies,
-                        profile: liveProfile
-                    )
-                    if dependencies.appSession.activeProfile?.id == id {
-                        dependencies.appSession.clear()
-                    }
+                ) else {
+                    presentMutationBlockedAlert()
+                    return
                 }
-            ) else {
-                presentMutationBlockedAlert()
-                return
             }
             onProfilesChanged()
             dismissAfterDelete()

@@ -4,15 +4,46 @@ import os.log
 private let manifestVerifyLog = Logger(subsystem: "com.zizicici.watermelon", category: "MonthManifestVerify")
 
 extension MonthManifestStore {
+    enum VerificationFailure: Int, Sendable {
+        case downloadFailed = -1
+        case manifestMissing = -2
+        case reconciliationNotCommitted = -3
+
+        private static let domain = "RemoteIndexSyncService"
+
+        init?(_ error: Error) {
+            let ns = error as NSError
+            guard ns.domain == Self.domain else { return nil }
+            self.init(rawValue: ns.code)
+        }
+
+        func error(monthPath: String, underlying: Error? = nil) -> NSError {
+            var userInfo: [String: Any] = [
+                NSLocalizedDescriptionKey: String.localizedStringWithFormat(
+                    String(localized: "backup.manifest.error.downloadExistingManifest"), monthPath
+                )
+            ]
+            if let underlying { userInfo[NSUnderlyingErrorKey] = underlying }
+            return NSError(domain: Self.domain, code: rawValue, userInfo: userInfo)
+        }
+    }
+
     @concurrent
     static func verifyMonth(client: RemoteStorageClientProtocol, basePath: String, month: LibraryMonthKey,
                             layout: ManifestLayout, assertOwnership: RepoOwnershipGates? = nil,
                             snapshotObserver: SnapshotObserver? = nil) async throws {
+        let verificationObserver: SnapshotObserver? = snapshotObserver.map { observer in
+            { @Sendable event in
+                // The caller of the flush determines the failure scope.
+                if case .uncertain = event { return }
+                observer(event)
+            }
+        }
         do {
             try await verifyLoadedMonth(client: client, basePath: basePath, month: month, layout: layout,
-                assertOwnership: assertOwnership, snapshotObserver: snapshotObserver)
+                assertOwnership: assertOwnership, snapshotObserver: verificationObserver)
         } catch {
-            snapshotObserver?(.uncertain)
+            snapshotObserver?(RemoteFaultLite.isRepositoryUnavailable(error) ? .uncertain : .uncertainMonth(month))
             throw error
         }
     }
@@ -27,50 +58,7 @@ extension MonthManifestStore {
     ) async throws {
         let monthRelativePath = String(format: "%04d/%02d", month.year, month.month)
         let manifestPath = layout.manifestAbsolutePath(basePath: basePath, year: month.year, month: month.month)
-        func missingManifestError() -> NSError {
-            NSError(
-                domain: "RemoteIndexSyncService",
-                code: -1,
-                userInfo: [
-                    NSLocalizedDescriptionKey: String.localizedStringWithFormat(
-                        String(localized: "backup.manifest.error.downloadExistingManifest"),
-                        monthRelativePath
-                    )
-                ]
-            )
-        }
-        // Confirmed-absent canonical (evicted): the download must fail this month closed, unlike the transient
-        // -1 above which keeps last-known-good cache and stays continuable.
-        func confirmedMissingManifestError() -> NSError {
-            NSError(
-                domain: "RemoteIndexSyncService",
-                code: -2,
-                userInfo: [
-                    NSLocalizedDescriptionKey: String.localizedStringWithFormat(
-                        String(localized: "backup.manifest.error.downloadExistingManifest"),
-                        monthRelativePath
-                    )
-                ]
-            )
-        }
-        // Reconcile proved rows invalid in memory but the correction could not be durably persisted/published —
-        // any fault in the prove→publish window (data-directory listing, listing reconcile, or corrective flush),
-        // so the cache still holds the un-pruned rows: the download must fail this month closed (like -2) rather
-        // than continue over a manifest this verify just proved invalid.
-        func reconcileFlushFailedError() -> NSError {
-            NSError(
-                domain: "RemoteIndexSyncService",
-                code: -3,
-                userInfo: [
-                    NSLocalizedDescriptionKey: String.localizedStringWithFormat(
-                        String(localized: "backup.manifest.error.downloadExistingManifest"),
-                        monthRelativePath
-                    )
-                ]
-            )
-        }
-        // Pre-check distinguishes "manifest gone" (drop stale cache entry) from "download failed" (error);
-        // `loadManifestDirect` collapses both into nil. A directory at the canonical slot is damaged/foreign
+        // A directory at the canonical slot is damaged/foreign
         // control state: an owned verify fails it closed (existingLiteManifestConflict, which is not a
         // continuable download-verify signal) so the month is never certified completed over it; a read-only
         // verify evicts the stale cache entry like a genuinely absent manifest.
@@ -85,7 +73,7 @@ extension MonthManifestStore {
                 // consumer can't read it as current truth, and fail the month closed (confirmed, not transient)
                 // so the download never falsely completes it from the cache this verify just evicted.
                 snapshotObserver?(.removed(month))
-                throw confirmedMissingManifestError()
+                throw VerificationFailure.manifestMissing.error(monthPath: monthRelativePath)
             }
             snapshotObserver?(.removed(month))
             return
@@ -104,14 +92,11 @@ extension MonthManifestStore {
                 // loadManifestDirect by `assertOwnership != nil`, so a read-only verify still never writes.
                 pushSchemaUpgrade: true,
                 assertOwnership: assertOwnership,
-                // Surface a clear download not-found (canonical deleted between probe and fetch) as a throw so
-                // the catch can evict, rather than collapsing it into the transient nil path below.
                 surfaceDownloadNotFound: true,
+                mapDownloadFailure: { VerificationFailure.downloadFailed.error(monthPath: monthRelativePath, underlying: $0) },
                 snapshotObserver: snapshotObserver
             ) else {
-                // metadata proved the canonical present but the download faulted transiently (not a clear
-                // not-found): the canonical still exists, so keep the cache so the download can use last-known-good.
-                throw missingManifestError()
+                throw VerificationFailure.downloadFailed.error(monthPath: monthRelativePath)
             }
             store = loaded
         } catch {
@@ -119,15 +104,15 @@ extension MonthManifestStore {
             // the download path can't restore from it: a confirmed-corrupt load (-34/-35) or a clear not-found on
             // the initial canonical fetch (deleted between the metadata probe and the download). A later owned
             // schema-flush/read-back failure — even one whose error chain wraps a not-found — must surface, not
-            // evict; a transient initial download fault (loadManifestDirect → nil → missingManifestError) keeps
-            // the cache. Match the dedicated marker, never a chain-classified not-found.
+            // evict; an initial download fault of unknown scope keeps the cache. Match the dedicated marker,
+            // never a chain-classified not-found.
             if isConfirmedInvalidManifest(error) {
                 snapshotObserver?(.removed(month))
                 throw error
             }
             if MonthManifestStore.isManifestDownloadNotFoundError(error) {
                 snapshotObserver?(.removed(month))
-                throw confirmedMissingManifestError()
+                throw VerificationFailure.manifestMissing.error(monthPath: monthRelativePath, underlying: error)
             }
             throw error
         }
@@ -193,7 +178,7 @@ extension MonthManifestStore {
             if store.dirty,
                RemoteFaultLite.classify(error) != .cancelled,
                !((error as? LiteRepoError)?.isUploadFailFast ?? false) {
-                throw reconcileFlushFailedError()
+                throw VerificationFailure.reconciliationNotCommitted.error(monthPath: monthRelativePath, underlying: error)
             }
             throw error
         }
@@ -201,7 +186,7 @@ extension MonthManifestStore {
         store.publishSnapshot()
     }
 
-    private static func isConfirmedInvalidManifest(_ error: Error) -> Bool {
+    static func isConfirmedInvalidManifest(_ error: Error) -> Bool {
         let ns = error as NSError
         return ns.domain == "MonthManifestStore" && (ns.code == -34 || ns.code == -35)
     }

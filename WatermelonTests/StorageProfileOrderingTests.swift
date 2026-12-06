@@ -5,7 +5,7 @@ final class StorageProfileOrderingTests: XCTestCase {
     func testNodeTypeDisplayOrderKeepsCloudProvidersLast() {
         XCTAssertEqual(
             StorageType.nodeTypeDisplayOrder,
-            [.externalVolume, .smb, .webdav, .sftp, .s3, .onedrive, .dropbox, .googleDrive]
+            [.iosDevice, .externalVolume, .smb, .webdav, .sftp, .s3, .onedrive, .dropbox, .googleDrive]
         )
     }
 }

@@ -142,6 +142,7 @@ enum MediaBrowserSectionID: Hashable, Sendable {
 enum MediaBrowserItemID: Hashable, Sendable, Comparable {
     case local(String)
     case remote(fingerprint: Data, storageMonth: LibraryMonthKey)
+    case remoteLibrary(owner: String, handle: String)
 
     static func < (lhs: MediaBrowserItemID, rhs: MediaBrowserItemID) -> Bool {
         switch (lhs, rhs) {
@@ -156,6 +157,10 @@ enum MediaBrowserItemID: Hashable, Sendable, Comparable {
                 return lhsFingerprint.lexicographicallyPrecedes(rhsFingerprint)
             }
             return lhsMonth < rhsMonth
+        case let (.remoteLibrary(lhsOwner, lhsHandle), .remoteLibrary(rhsOwner, rhsHandle)):
+            return lhsOwner == rhsOwner ? lhsHandle < rhsHandle : lhsOwner < rhsOwner
+        case (.remoteLibrary, _): return false
+        case (_, .remoteLibrary): return true
         }
     }
 }
@@ -166,13 +171,18 @@ struct LocalMediaReference: Hashable, Sendable {
 }
 
 struct RemoteMediaReference: Hashable, Sendable {
-    let fingerprint: Data
+    let fingerprint: Data?
     let photoRelativePath: String?
     let videoRelativePath: String?
     let photoContentHash: Data?
     let videoContentHash: Data?
     let storageMonth: LibraryMonthKey
     let isIncomplete: Bool
+    var libraryOwner: String? = nil
+    var libraryHandle: String? = nil
+    var libraryAssetRevision: String? = nil
+    var libraryAssetCreationDateMs: Int64? = nil
+    var libraryAssetModificationDateMs: Int64? = nil
 }
 
 enum MediaBrowserBacking: Hashable, Sendable {
@@ -276,10 +286,11 @@ struct MediaBrowserItem: Hashable, Sendable {
         remote: RemoteMediaReference,
         fileSize: Int64? = nil
     ) {
-        id = .remote(
-            fingerprint: remote.fingerprint,
-            storageMonth: remote.storageMonth
-        )
+        if let owner = remote.libraryOwner, let handle = remote.libraryHandle {
+            id = .remoteLibrary(owner: owner, handle: handle)
+        } else {
+            id = .remote(fingerprint: remote.fingerprint!, storageMonth: remote.storageMonth)
+        }
         self.kind = kind
         self.creationDateMs = creationDateMs
         self.fileSize = fileSize
@@ -410,12 +421,15 @@ struct MediaBrowserSnapshot: Sendable {
     private let sourceSections: [MediaBrowserSection]
     private let sourceLocations: [MediaBrowserItemID: ItemLocation]
     private let localFingerprintAliases: [String: Data]
+    private let localFingerprintAliasMonths: [String: LibraryMonthKey]
     private let remoteLocationsByFingerprint: [Data: ItemLocation]
+    private let peerRemoteLocationsByMonth: [LibraryMonthKey: [Data: ItemLocation]]
     private let localLocationsByFingerprint: [Data: ItemLocation]
 
     init(
         sections: [MediaBrowserSection],
         localFingerprintAliases: [String: Data] = [:],
+        localFingerprintAliasMonths: [String: LibraryMonthKey] = [:],
         filter: MediaBrowserFilter = .all,
         mediaFilter: MediaBrowserMediaFilter = .all,
         sortOrder: MediaBrowserSortOrder = .month
@@ -423,7 +437,9 @@ struct MediaBrowserSnapshot: Sendable {
         sourceSections = sections
         var locations: [MediaBrowserItemID: ItemLocation] = [:]
         var aliases = localFingerprintAliases
+        var aliasMonths = localFingerprintAliasMonths
         var remoteByFingerprint: [Data: ItemLocation] = [:]
+        var peerRemoteByMonth: [LibraryMonthKey: [Data: ItemLocation]] = [:]
         var localByFingerprint: [Data: ItemLocation] = [:]
         for (sectionIndex, section) in sections.enumerated() {
             for (itemIndex, item) in section.items.enumerated() {
@@ -431,12 +447,21 @@ struct MediaBrowserSnapshot: Sendable {
                 locations[item.id] = location
                 switch item.backing {
                 case .remote(let remote, let local):
-                    let previous = remoteByFingerprint[remote.fingerprint]
-                    if previous.map({ item.id < sections[$0.section].items[$0.item].id }) ?? true {
-                        remoteByFingerprint[remote.fingerprint] = location
-                    }
-                    if let local {
-                        if aliases[local.identifier] == nil { aliases[local.identifier] = remote.fingerprint }
+                    if let fingerprint = remote.fingerprint {
+                        let previous = remoteByFingerprint[fingerprint]
+                        if previous.map({ item.id < sections[$0.section].items[$0.item].id }) ?? true {
+                            remoteByFingerprint[fingerprint] = location
+                        }
+                        if let local, aliases[local.identifier] == nil { aliases[local.identifier] = fingerprint }
+                        if remote.libraryOwner != nil {
+                            let previous = peerRemoteByMonth[remote.storageMonth]?[fingerprint]
+                            if previous.map({ item.id < sections[$0.section].items[$0.item].id }) ?? true {
+                                peerRemoteByMonth[remote.storageMonth, default: [:]][fingerprint] = location
+                            }
+                            if let local, aliasMonths[local.identifier] == nil {
+                                aliasMonths[local.identifier] = remote.storageMonth
+                            }
+                        }
                     }
                 case .local(let local, _):
                     if let fingerprint = local.fingerprint {
@@ -450,7 +475,9 @@ struct MediaBrowserSnapshot: Sendable {
         }
         sourceLocations = locations
         self.localFingerprintAliases = aliases
+        self.localFingerprintAliasMonths = aliasMonths
         remoteLocationsByFingerprint = remoteByFingerprint
+        peerRemoteLocationsByMonth = peerRemoteByMonth
         localLocationsByFingerprint = localByFingerprint
         let sourceSections = filter == .all && mediaFilter == .all ? sections : sections.compactMap { section in
             let items = section.items.filter { filter.includes($0) && mediaFilter.includes($0) }
@@ -500,7 +527,7 @@ struct MediaBrowserSnapshot: Sendable {
         for section in sections {
             for item in section.items {
                 indexesByID[item.id] = references.count
-                references.append(MediaBrowserPageReference(item.id))
+                references.append(MediaBrowserPageReference(item))
             }
         }
         itemIndexByID = indexesByID
@@ -528,11 +555,16 @@ struct MediaBrowserSnapshot: Sendable {
         } else {
             switch id {
             case .local(let identifier):
-                guard let fingerprint = localFingerprintAliases[identifier],
-                      var remote = remoteLocationsByFingerprint[fingerprint] else { return nil }
-                if let preferredID, case .remote(let preferredFingerprint, _) = preferredID,
-                   preferredFingerprint == fingerprint,
-                   let preferred = sourceLocations[preferredID] {
+                guard let fingerprint = localFingerprintAliases[identifier] else { return nil }
+                let month = localFingerprintAliasMonths[identifier]
+                let candidate: ItemLocation?
+                if let month { candidate = peerRemoteLocationsByMonth[month]?[fingerprint] }
+                else { candidate = remoteLocationsByFingerprint[fingerprint] }
+                guard var remote = candidate else { return nil }
+                if let preferredID, let preferred = sourceLocations[preferredID],
+                   case .remote(let reference, _) = sourceSections[preferred.section].items[preferred.item].backing,
+                   reference.fingerprint == fingerprint,
+                   month.map({ reference.storageMonth == $0 }) ?? (reference.libraryOwner == nil) {
                     remote = preferred
                 }
                 let item = sourceSections[remote.section].items[remote.item]
@@ -546,6 +578,8 @@ struct MediaBrowserSnapshot: Sendable {
                 )
             case .remote(let fingerprint, _):
                 location = localLocationsByFingerprint[fingerprint]
+            case .remoteLibrary:
+                location = nil
             }
         }
         guard let location else { return nil }
@@ -639,16 +673,37 @@ struct MediaBrowserSnapshot: Sendable {
 struct MediaBrowserPageReference: Sendable {
     private var resolvedID: MediaBrowserItemID
     private let localIdentifier: String?
+    private var peerLocalFallback: (identifier: String, fingerprint: Data, month: LibraryMonthKey)?
 
     init(_ id: MediaBrowserItemID) {
         resolvedID = id
         if case .local(let identifier) = id { localIdentifier = identifier } else { localIdentifier = nil }
     }
 
+    init(_ item: MediaBrowserItem) {
+        self.init(item.id)
+        updatePeerLocalFallback(item)
+    }
+
     mutating func resolve(in snapshot: MediaBrowserSnapshot) -> MediaBrowserItem? {
         let local = localIdentifier.flatMap { snapshot.resolve(.local($0), preferring: resolvedID) }
         if let local { resolvedID = local.id }
-        return local ?? snapshot.resolve(resolvedID)
+        if let item = local ?? snapshot.resolve(resolvedID) {
+            updatePeerLocalFallback(item)
+            return item
+        }
+        guard let fallback = peerLocalFallback,
+              let candidate = snapshot.resolve(.local(fallback.identifier)),
+              candidate.id == .local(fallback.identifier), candidate.fingerprint == fallback.fingerprint,
+              snapshot.month(for: candidate.id) == fallback.month else { return nil }
+        return candidate
+    }
+
+    private mutating func updatePeerLocalFallback(_ item: MediaBrowserItem) {
+        guard case .remoteLibrary = resolvedID else { return }
+        if let identifier = item.localIdentifier, let fingerprint = item.fingerprint, let month = item.remoteMonth {
+            peerLocalFallback = (identifier, fingerprint, month)
+        } else { peerLocalFallback = nil }
     }
 }
 

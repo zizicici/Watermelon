@@ -1,4 +1,5 @@
 import Foundation
+import MoreKit
 @preconcurrency import Photos
 import os.log
 
@@ -60,10 +61,48 @@ final class HomeDataProcessingWorker: @unchecked Sendable {
         let payload: LibraryInitialPayload
     }
 
+    private typealias PeerAsset = PeerLibraryProtocol.Asset
+
+    private struct PeerPhotoLibrary {
+        let authorization: PHAuthorizationStatus
+        var fetchResult: PHFetchResult<PHAsset>
+    }
+
+    private struct PeerLibraryCache {
+        let id = UUID()
+        var indexRevision: UInt64
+        var revision: UUID?
+        var pendingImportIDs = Set<String>()
+        var changedIDs = Set<String>()
+        var photoChangedIDs = Set<String>()
+    }
+
+    private struct PeerLibraryRead: @unchecked Sendable {
+        let cacheID: UUID
+        let indexRevision: UInt64
+        let fullFetch: PHFetchResult<PHAsset>?
+        let itemCount: Int
+        let changedIDs: [String]
+        var photoChangedIDs = Set<String>()
+    }
+
+    struct PeerImportIndexInput: Sendable {
+        fileprivate let trackerID: UUID
+        fileprivate let indexRevision: UInt64
+        fileprivate let isFull: Bool
+        let assetIDs: Set<String>
+    }
+
+    private struct PeerImportIndexTracker {
+        let id = UUID()
+        var indexRevision: UInt64?
+        var changedIDs = Set<String>()
+    }
+
     private let photoLibraryService: PhotoLibraryService
     private let fetchLocalLibrary: @Sendable (PhotoLibraryQuery) -> LocalLibraryInput?
     private let contentHashIndexRepository: ContentHashIndexRepository
-    private let remoteMonthSnapshot: @Sendable (LibraryMonthKey) -> RemoteLibraryMonthDelta?
+    private let remoteMonthSnapshot: @Sendable (LibraryMonthKey) -> RemoteLibraryMonthSnapshot?
     private let processingQueue = DispatchQueue(
         label: "com.zizicici.watermelon.homeData.processing",
         qos: .userInitiated
@@ -72,6 +111,11 @@ final class HomeDataProcessingWorker: @unchecked Sendable {
     private let localIndex = HomeLocalIndexEngine()
     private let remoteIndex = HomeRemoteIndexEngine()
     private var trackedFetchResults: [PhotoLibraryFetchCollection] = []
+    private let peerLibraryReadGate = AsyncSemaphore(value: 1)
+    private var peerPhotoLibrary: PeerPhotoLibrary?
+    private var peerLibraryCache: PeerLibraryCache?
+    private var peerImportIndexTracker: PeerImportIndexTracker?
+    let peerLibraryChanges = ChangeSignal<Void>()
 
     private var isAppActive = true
     private var needsLocalIndexReload = false
@@ -81,11 +125,12 @@ final class HomeDataProcessingWorker: @unchecked Sendable {
     private var hasActiveConnection = false
     private var remoteProfileKey: String?
     private var needsRemoteBootstrap = false
+    private weak var remotePeerCatalog: PeerLibraryCatalog?
 
     init(
         photoLibraryService: PhotoLibraryService,
         contentHashIndexRepository: ContentHashIndexRepository,
-        remoteMonthSnapshot: @escaping @Sendable (LibraryMonthKey) -> RemoteLibraryMonthDelta?,
+        remoteMonthSnapshot: @escaping @Sendable (LibraryMonthKey) -> RemoteLibraryMonthSnapshot?,
         fetchLocalLibrary: (@Sendable (PhotoLibraryQuery) -> LocalLibraryInput?)? = nil
     ) {
         self.photoLibraryService = photoLibraryService
@@ -100,12 +145,20 @@ final class HomeDataProcessingWorker: @unchecked Sendable {
         }
     }
 
-    func remoteSnapshotRevisionForQuery(hasActiveConnection: Bool) -> UInt64? {
+    func remoteSnapshotRevisionForQuery(hasActiveConnection: Bool, profileKey: String?) -> UInt64? {
         processingQueue.sync {
-            if hasActiveConnection, needsRemoteBootstrap {
+            if hasActiveConnection, needsRemoteBootstrap || remoteProfileKey != profileKey {
                 return nil
             }
             return remoteIndex.snapshotRevision
+        }
+    }
+
+    func fetchAssetsForPeerTransfer(localIdentifiers: Set<String>) async -> [PHAsset] {
+        await withCheckedContinuation { continuation in
+            processingQueue.async {
+                continuation.resume(returning: self.photoLibraryService.fetchAssets(localIdentifiers: localIdentifiers))
+            }
         }
     }
 
@@ -115,6 +168,461 @@ final class HomeDataProcessingWorker: @unchecked Sendable {
                 continuation.resume(returning: self.photoLibraryService.collectAssetIDs(query: .library(.all)))
             }
         }
+    }
+
+    func beginPeerImportIndexCheck() async -> PeerImportIndexInput? {
+        await withCheckedContinuation { continuation in
+            processingQueue.async { continuation.resume(returning: self.peerImportIndexInput()) }
+        }
+    }
+
+    private func peerImportIndexInput() -> PeerImportIndexInput? {
+        guard let fetch = peerPhotoLibraryFetch() else { return nil }
+        if let tracker = peerImportIndexTracker, let revision = tracker.indexRevision {
+            let delta = contentHashIndexRepository.changes.delta(since: revision)
+            if case .touched(let indexedIDs) = delta.change {
+                peerImportIndexTracker?.changedIDs.removeAll()
+                return .init(trackerID: tracker.id, indexRevision: delta.revision, isFull: false,
+                    assetIDs: indexedIDs.union(tracker.changedIDs))
+            }
+        }
+        let revision = contentHashIndexRepository.changes.currentRevision
+        let tracker = PeerImportIndexTracker()
+        peerImportIndexTracker = tracker
+        var ids = Set<String>()
+        ids.reserveCapacity(fetch.count)
+        fetch.enumerateObjects { asset, _, _ in ids.insert(asset.localIdentifier) }
+        return .init(trackerID: tracker.id, indexRevision: revision, isFull: true, assetIDs: ids)
+    }
+
+    func finishPeerImportIndexCheck(_ input: PeerImportIndexInput, prepared: Bool) async {
+        await withCheckedContinuation { continuation in
+            processingQueue.async {
+                if let tracker = self.peerImportIndexTracker, tracker.id == input.trackerID {
+                    if prepared {
+                        let changes = self.contentHashIndexRepository.changes
+                        let delta = changes.delta(since: input.indexRevision)
+                        switch delta.change {
+                        case .touched(let ids):
+                            self.peerImportIndexTracker?.changedIDs.formUnion(ids.subtracting(input.assetIDs))
+                            self.peerImportIndexTracker?.indexRevision = delta.revision
+                        case .bulkInvalidation where input.isFull && changes.lastBulkInvalidationRevision <= input.indexRevision:
+                            // Index writes during a full preflight can exhaust the per-asset history.
+                            self.peerImportIndexTracker?.indexRevision = delta.revision
+                        case .bulkInvalidation:
+                            self.peerImportIndexTracker = nil
+                        }
+                    } else if input.isFull {
+                        self.peerImportIndexTracker = nil
+                    } else {
+                        self.peerImportIndexTracker?.changedIDs.formUnion(input.assetIDs)
+                    }
+                }
+                continuation.resume()
+            }
+        }
+    }
+
+    @concurrent func peerUploadMatches(_ identifiers: [String], in view: PeerLibraryCatalog.View) async throws -> Set<String> {
+        try await peerTransferMatches(identifiers, in: view, remoteHandles: nil)
+    }
+
+    @concurrent func peerDownloadMatches(_ handles: [String], in view: PeerLibraryCatalog.View) async throws -> Set<String> {
+        let included = Set(handles)
+        let fingerprints = Set(handles.compactMap { PeerLibraryCatalog.digest(view.asset(for: $0)?.fingerprintHex) })
+        guard !fingerprints.isEmpty else { return [] }
+        let identifiers = try await onPeerLibraryQueue {
+            Set(try self.contentHashIndexRepository.fetchAssetIDsByFingerprints(fingerprints).values.joined())
+        }
+        return try await peerTransferMatches(Array(identifiers), in: view, remoteHandles: included)
+    }
+
+    @concurrent private func peerTransferMatches(_ identifiers: [String], in view: PeerLibraryCatalog.View,
+                                                  remoteHandles: Set<String>?) async throws -> Set<String> {
+        guard view.hasFingerprints else { return [] }
+        var matches = Set<String>()
+        let batchSize = 128
+        for start in stride(from: 0, to: identifiers.count, by: batchSize) {
+            try Task.checkCancellation()
+            let batch = Set(identifiers[start..<min(start + batchSize, identifiers.count)])
+            let verified = try await onPeerLibraryQueue {
+                try autoreleasepool {
+                    let caches = try self.contentHashIndexRepository.fetchAssetHashCaches(assetIDs: batch, includeResourceSizes: true)
+                    let candidates = Set(caches.compactMap { id, cache in
+                        view.containsFingerprint(cache.assetFingerprint) ? id : nil
+                    })
+                    var verified = Set<String>()
+                    for asset in self.photoLibraryService.fetchAssets(localIdentifiers: candidates) {
+                        let creationDateMs = PeerTransferImportIdentity.normalizedCreationDate(asset.creationDate)
+                        let entries = BackupAssetResourcePlanner.orderedResourcesWithRoleSlot(from: PHAssetResource.assetResources(for: asset))
+                        guard let cache = Self.validPeerHashCache(caches[asset.localIdentifier], for: asset, entries: entries) else { continue }
+                        if let remoteHandles {
+                            // During a download the remote capture date is the source date.
+                            for handle in view.matchingHandles(for: cache, creationDateMs: nil) where remoteHandles.contains(handle) {
+                                guard let remote = view.asset(for: handle),
+                                      PeerTransferImportIdentity.matchesCreationDate(sourceMilliseconds: remote.creationDateMs,
+                                          actualMilliseconds: creationDateMs) else { continue }
+                                verified.insert(handle)
+                            }
+                        } else if view.matchingHandles(for: cache, creationDateMs: creationDateMs).first(where: { _ in true }) != nil {
+                            verified.insert(asset.localIdentifier)
+                        }
+                    }
+                    return verified
+                }
+            }
+            matches.formUnion(verified)
+        }
+        return matches
+    }
+
+    @concurrent func peerLibraryAssets(since revision: UUID?, publication: PeerImportPublication) async throws -> PeerLibraryLocalService.AssetUpdate {
+        guard await peerLibraryReadGate.wait() else { throw CancellationError() }
+        defer { peerLibraryReadGate.signal() }
+        let cancellation = BackupCancellationController()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            let (initialRead, initialVisibility) = try await onPeerLibraryQueue {
+                let visibility = publication.snapshot()
+                return (try self.beginPeerLibraryRead(since: revision, pending: visibility.pending), visibility)
+            }
+            do {
+                let nextRevision = UUID()
+                let isFull = initialRead.fullFetch != nil
+                var read = initialRead
+                var visibility = initialVisibility
+                var assets = try await readPeerLibraryBatches(read, pending: visibility.pending, cancellation: cancellation)
+                var replayed = Set<String>()
+                var replacements: [String: PeerAsset] = [:]
+                while true {
+                    let completedRead = read
+                    let completedVisibility = visibility
+                    let (nextRead, latest) = try await onPeerLibraryQueue {
+                        try cancellation.throwIfCancelled()
+                        guard let cache = self.peerLibraryCache, cache.id == completedRead.cacheID,
+                              self.peerPhotoLibrary?.authorization == self.photoLibraryService.authorizationStatus() else {
+                            throw PeerLibraryError.stale
+                        }
+                        let latest = publication.snapshot()
+                        let publicationChanged = latest.revision != completedVisibility.revision
+                        if isFull && (publicationChanged || !cache.photoChangedIDs.isEmpty) {
+                            guard let delta = self.takePeerLibraryDelta(cache: cache, since: completedRead.indexRevision,
+                                visibilityChanges: completedVisibility.pending.symmetricDifference(latest.pending)) else {
+                                throw PeerLibraryError.stale
+                            }
+                            return (Optional(delta), latest)
+                        }
+                        guard !publicationChanged else { throw PeerLibraryError.stale }
+                        self.peerLibraryCache?.indexRevision = completedRead.indexRevision
+                        self.peerLibraryCache?.revision = nextRevision
+                        self.peerLibraryCache?.pendingImportIDs = completedVisibility.pending
+                        return (nil, latest)
+                    }
+                    guard let nextRead else { break }
+                    let updated = try await readPeerLibraryBatches(nextRead, pending: latest.pending, cancellation: cancellation)
+                    for handle in nextRead.changedIDs { replacements[handle] = nil }
+                    for asset in updated { replacements[asset.handle] = asset }
+                    replayed.formUnion(nextRead.changedIDs)
+                    read = nextRead
+                    visibility = latest
+                }
+                if !replayed.isEmpty {
+                    assets.removeAll { replayed.contains($0.handle) }
+                    assets.append(contentsOf: replacements.values)
+                }
+                let removed = Set(initialRead.changedIDs).subtracting(assets.lazy.map(\.handle))
+                return .init(revision: nextRevision, isFull: isFull, assets: assets, removed: removed,
+                    photoChangedIDs: initialRead.photoChangedIDs)
+            } catch {
+                try await onPeerLibraryQueue {
+                    guard self.peerLibraryCache?.id == initialRead.cacheID else { return }
+                    if initialRead.fullFetch == nil {
+                        self.peerLibraryCache?.changedIDs.formUnion(initialRead.changedIDs)
+                        self.peerLibraryCache?.photoChangedIDs.formUnion(initialRead.photoChangedIDs)
+                    } else { self.peerLibraryCache = nil }
+                }
+                throw error
+            }
+        } onCancel: {
+            cancellation.cancel()
+        }
+    }
+
+    private func onPeerLibraryQueue<Value: Sendable>(_ body: @escaping @Sendable () throws -> Value) async throws -> Value {
+        try await withCheckedThrowingContinuation { continuation in
+            processingQueue.async { continuation.resume(with: Result(catching: body)) }
+        }
+    }
+
+    private func beginPeerLibraryRead(since revision: UUID?, pending: Set<String>) throws -> PeerLibraryRead {
+        guard let fetched = peerPhotoLibraryFetch() else { throw PeerLibraryError.denied }
+        if let cache = peerLibraryCache, let revision, revision == cache.revision,
+           let delta = takePeerLibraryDelta(cache: cache, since: cache.indexRevision,
+               visibilityChanges: cache.pendingImportIDs.symmetricDifference(pending)) {
+            return delta
+        }
+
+        let revision = contentHashIndexRepository.changes.currentRevision
+        let cache = PeerLibraryCache(indexRevision: revision)
+        peerLibraryCache = cache
+        return .init(cacheID: cache.id, indexRevision: revision, fullFetch: fetched, itemCount: fetched.count,
+            changedIDs: [])
+    }
+
+    private func takePeerLibraryDelta(cache: PeerLibraryCache, since revision: UInt64,
+                                      visibilityChanges: Set<String>) -> PeerLibraryRead? {
+        let delta = contentHashIndexRepository.changes.delta(since: revision)
+        guard case .touched(let indexedIDs) = delta.change else { return nil }
+        var changedIDs = cache.changedIDs
+        changedIDs.formUnion(indexedIDs)
+        changedIDs.formUnion(visibilityChanges)
+        peerLibraryCache?.changedIDs.removeAll()
+        peerLibraryCache?.photoChangedIDs.removeAll()
+        return .init(cacheID: cache.id, indexRevision: delta.revision, fullFetch: nil, itemCount: changedIDs.count,
+            changedIDs: Array(changedIDs), photoChangedIDs: cache.photoChangedIDs)
+    }
+
+    private func readPeerLibraryBatches(_ read: PeerLibraryRead, pending: Set<String>,
+                                        cancellation: BackupCancellationController) async throws -> [PeerAsset] {
+        let batchSize = 32
+        var assets: [PeerAsset] = []
+        for start in stride(from: 0, to: read.itemCount, by: batchSize) {
+            let range = start ..< min(start + batchSize, read.itemCount)
+            let batch = try await onPeerLibraryQueue {
+                try cancellation.throwIfCancelled()
+                guard self.peerLibraryCache?.id == read.cacheID else { throw PeerLibraryError.stale }
+                return try self.readPeerLibraryBatch(read, range: range, pending: pending, cancellation: cancellation)
+            }
+            assets.append(contentsOf: batch)
+        }
+        return assets
+    }
+
+    private func readPeerLibraryBatch(_ read: PeerLibraryRead, range: Range<Int>,
+                                      pending: Set<String>,
+                                      cancellation: BackupCancellationController) throws -> [PeerAsset] {
+        try autoreleasepool {
+            let assets = (read.fullFetch.map { fetch in range.map { fetch.object(at: $0) } }
+                ?? photoLibraryService.fetchAssets(localIdentifiers: Set(read.changedIDs[range])))
+                .filter { !pending.contains($0.localIdentifier) }
+            let identifiers = Set(assets.map(\.localIdentifier))
+            let caches = try contentHashIndexRepository.fetchAssetHashCaches(assetIDs: identifiers, includeResourceSizes: true)
+            let sizes = try contentHashIndexRepository.fetchAssetSizes(assetIDs: identifiers)
+            return try assets.map { asset in
+                try cancellation.throwIfCancelled()
+                return Self.peerLibraryAsset(asset, candidate: caches[asset.localIdentifier], knownSize: sizes[asset.localIdentifier])
+            }
+        }
+    }
+
+    func peerLibrarySizesChanged(_ updates: [AssetSizeUpdate]) {
+        processingQueue.async {
+            guard self.peerLibraryCache != nil else { return }
+            self.peerLibraryCache?.changedIDs.formUnion(updates.lazy.map(\.assetLocalIdentifier))
+            self.peerLibraryChanges.publish()
+        }
+    }
+
+    func resetPeerLibrary(photoAccessLost: Bool = false) {
+        processingQueue.async {
+            if photoAccessLost {
+                self.resetPeerPhotoLibrary()
+            } else {
+                self.invalidatePeerLibrary()
+                if self.peerImportIndexTracker == nil { self.peerPhotoLibrary = nil }
+            }
+        }
+    }
+
+    private func peerPhotoLibraryFetch() -> PHFetchResult<PHAsset>? {
+        let authorization = photoLibraryService.authorizationStatus()
+        guard authorization == .authorized || authorization == .limited else {
+            resetPeerPhotoLibrary()
+            return nil
+        }
+        if let peerPhotoLibrary, peerPhotoLibrary.authorization == authorization { return peerPhotoLibrary.fetchResult }
+        resetPeerPhotoLibrary()
+        let fetch = photoLibraryService.fetchAssetsResult()
+        peerPhotoLibrary = .init(authorization: authorization, fetchResult: fetch)
+        return fetch
+    }
+
+    private func resetPeerPhotoLibrary() {
+        peerPhotoLibrary = nil
+        peerImportIndexTracker = nil
+        invalidatePeerLibrary()
+    }
+
+    private func invalidatePeerLibrary() {
+        guard peerLibraryCache != nil else { return }
+        peerLibraryCache = nil
+        peerLibraryChanges.publish()
+    }
+
+    private func recordPeerLibraryPhotoChange(_ change: PHChange) {
+        guard let fetch = peerPhotoLibrary?.fetchResult, let details = change.changeDetails(for: fetch) else { return }
+        guard details.hasIncrementalChanges else {
+            resetPeerPhotoLibrary()
+            return
+        }
+        let next = details.fetchResultAfterChanges
+        var updated = Set((details.insertedObjects + details.changedObjects).map(\.localIdentifier))
+        details.enumerateMoves { _, toIndex in
+            updated.insert(next.object(at: toIndex).localIdentifier)
+        }
+        peerPhotoLibrary?.fetchResult = next
+        peerImportIndexTracker?.changedIDs.formUnion(updated)
+        guard peerLibraryCache != nil else { return }
+        updated.formUnion(details.removedObjects.lazy.map(\.localIdentifier))
+        guard !updated.isEmpty else { return }
+        peerLibraryCache?.changedIDs.formUnion(updated)
+        peerLibraryCache?.photoChangedIDs.formUnion(updated)
+        peerLibraryChanges.publish()
+    }
+
+    private static func validPeerHashCache(_ value: LocalAssetHashCache?, for asset: PHAsset,
+                                           entries: [BackupSelectedResource]) -> LocalAssetHashCache? {
+        guard let value, !entries.isEmpty,
+              !asset.mediaSubtypes.contains(.photoLive) || PeerPhotoLibraryBridge.hasLivePhotoResources(entries.map(\.role)),
+              LibraryPresenceIndex.isRowCurrent(recordUpdatedAt: value.updatedAt, assetModificationDate: asset.modificationDate),
+              entries.count == value.hashesByRoleSlot.count,
+              entries.allSatisfy({ entry in
+                  let key = AssetResourceRoleSlot(role: entry.role, slot: entry.slot)
+                  guard value.hashesByRoleSlot[key]?.count == 32, let size = value.sizesByRoleSlot[key] else { return false }
+                  return size >= 0 && size <= PeerLibraryProtocol.maximumMetadataResourceBytes
+              }),
+              PeerLibraryCatalog.total(Array(value.sizesByRoleSlot.values)) == value.totalFileSizeBytes else { return nil }
+        let fingerprint = BackupAssetResourcePlanner.assetFingerprint(resourceRoleSlotHashes: entries.map {
+            ($0.role, $0.slot, value.hashesByRoleSlot[.init(role: $0.role, slot: $0.slot)]!)
+        })
+        return fingerprint == value.assetFingerprint ? value : nil
+    }
+
+    private static func peerLibraryAsset(_ asset: PHAsset, candidate: LocalAssetHashCache?,
+                                         knownSize: AssetSizeSnapshot?) -> PeerLibraryProtocol.Asset {
+        let entries = BackupAssetResourcePlanner.orderedResourcesWithRoleSlot(from: PHAssetResource.assetResources(for: asset))
+        let cache = validPeerHashCache(candidate, for: asset, entries: entries)
+        let resources = entries.map { entry in
+            let key = AssetResourceRoleSlot(role: entry.role, slot: entry.slot)
+            return PeerLibraryProtocol.Resource(role: entry.role, slot: entry.slot,
+                originalName: PeerPhotoLibraryBridge.transferFileName(PhotoLibraryService.safeOriginalFilename(for: entry.resource)),
+                size: cache?.sizesByRoleSlot[key],
+                hashHex: cache?.hashesByRoleSlot[key]?.hexString)
+        }
+        let modificationDateMs = LibraryCreationDate.optionalMilliseconds(asset.modificationDate)
+        let cachedSize = knownSize.flatMap {
+            $0.modificationDateMs == modificationDateMs ? $0.totalFileSizeBytes : nil
+        }
+        let totalSize = cache?.totalFileSizeBytes ?? cachedSize ?? peerLibraryMetadataSize(for: asset, entries: entries)
+        return PeerLibraryProtocol.Asset(handle: asset.localIdentifier,
+            creationDateMs: PeerTransferImportIdentity.normalizedCreationDate(asset.creationDate),
+            mediaKind: asset.mediaType == .video ? .video : asset.mediaSubtypes.contains(.photoLive) ? .livePhoto : .photo,
+            width: asset.pixelWidth, height: asset.pixelHeight,
+            durationMs: asset.mediaType == .video ? Int64(exactly: (max(0, asset.duration) * 1_000).rounded()) : nil,
+            fingerprintHex: cache?.assetFingerprint.hexString,
+            resources: resources, indexState: cache == nil ? .pending : .ready,
+            totalSizeBytes: totalSize, modificationDateMs: modificationDateMs)
+    }
+
+    private static func peerLibraryMetadataSize(for asset: PHAsset, entries: [BackupSelectedResource]) -> Int64? {
+        guard !entries.isEmpty, entries.count <= PeerLibraryProtocol.maximumResourcesPerAsset,
+              !asset.mediaSubtypes.contains(.photoLive) || PeerPhotoLibraryBridge.hasLivePhotoResources(entries.map(\.role))
+        else { return nil }
+        var total: Int64 = 0
+        for entry in entries {
+            let size = PhotoLibraryService.resourceFileSize(entry.resource)
+            guard size > 0, size <= PeerLibraryProtocol.maximumMetadataResourceBytes else { return nil }
+            total += size
+        }
+        return total
+    }
+
+    private static let peerBrowserMatchBatchSize = 128
+
+    @concurrent func localIdentifiersByMonth(for fingerprints: Set<Data>,
+                                              timeZone: MonthGroupingTimeZonePreference) async -> [LibraryMonthKey: [Data: String]] {
+        let calendar = LibraryMonthKey.monthCalendar(preference: timeZone)
+        let batchSize = Self.peerBrowserMatchBatchSize
+        var result: [LibraryMonthKey: [Data: String]] = [:]
+        var start = fingerprints.startIndex
+        do {
+            while start != fingerprints.endIndex {
+                try Task.checkCancellation()
+                let end = fingerprints.index(start, offsetBy: batchSize, limitedBy: fingerprints.endIndex) ?? fingerprints.endIndex
+                let batch = Set(fingerprints[start..<end])
+                var after: LocalAssetFingerprintCandidate?
+                while true {
+                    try Task.checkCancellation()
+                    let cursor = after
+                    let page = try await onPeerLibraryQueue {
+                        try autoreleasepool {
+                            let rows = try self.contentHashIndexRepository.fetchFingerprintCandidates(batch, after: cursor, limit: batchSize + 1)
+                            let candidates = rows.prefix(batchSize)
+                            return (matches: self.peerBrowserMatches(candidates, calendar: calendar),
+                                    next: rows.count > batchSize ? candidates.last : nil)
+                        }
+                    }
+                    for (month, handles) in page.matches {
+                        result[month, default: [:]].merge(handles) { first, _ in first }
+                    }
+                    guard let next = page.next else { break }
+                    after = next
+                }
+                start = end
+            }
+        } catch {
+            return [:]
+        }
+        return result
+    }
+
+    func localIdentifierForCurrentBytes(_ fingerprint: Data, month: LibraryMonthKey,
+                                       timeZone: MonthGroupingTimeZonePreference) -> String? {
+        let calendar = LibraryMonthKey.monthCalendar(preference: timeZone)
+        return processingQueue.sync {
+            let batchSize = Self.peerBrowserMatchBatchSize
+            var after: LocalAssetFingerprintCandidate?
+            while true {
+                let page = autoreleasepool {
+                    guard let rows = try? contentHashIndexRepository.fetchFingerprintCandidates([fingerprint], after: after, limit: batchSize + 1)
+                    else { return (match: Optional<String>.none, next: Optional<LocalAssetFingerprintCandidate>.none) }
+                    let candidates = rows.prefix(batchSize)
+                    return (match: peerBrowserMatches(candidates, calendar: calendar)[month]?[fingerprint],
+                            next: rows.count > batchSize ? candidates.last : nil)
+                }
+                if let match = page.match { return match }
+                guard let next = page.next else { return nil }
+                after = next
+            }
+        }
+    }
+
+    private func peerBrowserMatches(_ candidates: ArraySlice<LocalAssetFingerprintCandidate>,
+                                    calendar: Calendar) -> [LibraryMonthKey: [Data: String]] {
+        let assets = photoLibraryService.fetchAssets(localIdentifiers: Set(candidates.map(\.identifier)))
+        let assetsByID = Dictionary(uniqueKeysWithValues: assets.map { ($0.localIdentifier, $0) })
+        var result: [LibraryMonthKey: [Data: String]] = [:]
+        for candidate in candidates {
+            let record = candidate.record
+            guard let asset = assetsByID[candidate.identifier],
+                  LibraryPresenceIndex.isRowCurrent(recordUpdatedAt: record.updatedAt,
+                                                     assetModificationDate: asset.modificationDate) else { continue }
+            let month = LibraryMonthKey.from(date: asset.creationDate, calendar: calendar)
+            if result[month]?[record.fingerprint] == nil { result[month, default: [:]][record.fingerprint] = candidate.identifier }
+        }
+        return result
+    }
+
+    private func currentFingerprints(_ identifiers: Set<String>) -> [String: Data] {
+        let records = (try? contentHashIndexRepository.fetchAssetFingerprintRecords(assetIDs: identifiers)) ?? [:]
+        let assets = photoLibraryService.fetchAssets(localIdentifiers: identifiers)
+        var result: [String: Data] = [:]
+        for asset in assets {
+            guard let record = records[asset.localIdentifier],
+                  LibraryPresenceIndex.isRowCurrent(recordUpdatedAt: record.updatedAt, assetModificationDate: asset.modificationDate) else { continue }
+            result[asset.localIdentifier] = record.fingerprint
+        }
+        return result
     }
 
     func browserLocalSeed(expectedScope: HomeLocalLibraryScope) async -> HomeBrowserLocalSeed? {
@@ -379,16 +887,25 @@ final class HomeDataProcessingWorker: @unchecked Sendable {
 
     func syncRemoteSnapshot(
         state: RemoteLibrarySnapshotState,
-        hasActiveConnection: Bool
+        hasActiveConnection: Bool,
+        peerCatalog: PeerLibraryCatalog? = nil
     ) async -> Set<LibraryMonthKey> {
         await withCheckedContinuation { continuation in
             processingQueue.async {
                 let start = CFAbsoluteTimeGetCurrent()
                 let nextProfileKey = hasActiveConnection ? state.profileKey : nil
                 let connectionFlipped = self.hasActiveConnection != hasActiveConnection || self.remoteProfileKey != nextProfileKey
+                if let peerCatalog, self.remotePeerCatalog === peerCatalog,
+                   hasActiveConnection, !connectionFlipped, !self.needsRemoteBootstrap,
+                   self.remoteIndex.snapshotRevision == state.revision {
+                    continuation.resume(returning: [])
+                    return
+                }
+                self.remotePeerCatalog = hasActiveConnection ? peerCatalog : nil
                 self.remoteProfileKey = nextProfileKey
                 if connectionFlipped {
                     self.hasActiveConnection = hasActiveConnection
+                    self.needsRemoteBootstrap = true
                 }
 
                 // A cancelled connect can consume disconnected cache before ever flipping from connected.
@@ -406,7 +923,7 @@ final class HomeDataProcessingWorker: @unchecked Sendable {
                 let matchStart = CFAbsoluteTimeGetCurrent()
                 let touched = self.refreshBackedUpState(
                     connectionFlipped: connectionFlipped,
-                    remoteChangedMonths: remoteDelta.changedMonths
+                    remoteChangedMonths: remoteDelta.fingerprintChanges
                 )
                 let matchElapsed = CFAbsoluteTimeGetCurrent() - matchStart
                 changedMonths.formUnion(touched)
@@ -428,7 +945,10 @@ final class HomeDataProcessingWorker: @unchecked Sendable {
     }
 
     func setAppActive(_ active: Bool) {
-        processingQueue.async { self.isAppActive = active }
+        processingQueue.async {
+            self.isAppActive = active
+            if !active { self.resetPeerPhotoLibrary() }
+        }
     }
 
     func handlePhotoLibraryChange(
@@ -436,6 +956,7 @@ final class HomeDataProcessingWorker: @unchecked Sendable {
         completion: @escaping (HomeDataChangeResult) -> Void
     ) {
         processingQueue.async {
+            self.recordPeerLibraryPhotoChange(change)
             guard self.isAppActive, !self.needsLocalIndexReload else {
                 self.needsLocalIndexReload = true
                 DispatchQueue.main.async {
@@ -606,22 +1127,26 @@ final class HomeDataProcessingWorker: @unchecked Sendable {
         }
     }
 
-    func remoteOnlyItems(for month: LibraryMonthKey, expectedScope: HomeLocalLibraryScope) async throws -> [RemoteAlbumItem] {
+    func remoteOnlyItems(for month: LibraryMonthKey, expectedScope: HomeLocalLibraryScope,
+                         query: HomeRemoteMonthQuery) async throws -> [RemoteAlbumItem] {
         // Everything needed — raw remote delta and the local fingerprint set — is captured in
         // a single processingQueue hop so `buildRemoteItems` and the fingerprint diff below
         // see a consistent snapshot. Doing the PHAsset fetch outside the queue (as an earlier
         // version did) opened a window where a concurrent PHChange could delete a local asset
         // between snapshot and fetch, silently promoting its remote twin to remoteOnly and
         // triggering a redundant restore.
-        let query: RemoteOnlyQueryResult? = try await withCheckedThrowingContinuation { cont in
+        let result: RemoteOnlyQueryResult? = try await withCheckedThrowingContinuation { cont in
             processingQueue.async {
-                guard !self.needsLocalIndexReload else {
+                guard !self.needsLocalIndexReload, self.loadedScope == expectedScope else {
                     cont.resume(throwing: HomeLocalIndexReadError())
                     return
                 }
-                guard self.hasActiveConnection,
-                      self.loadedScope == expectedScope,
-                      let delta = self.remoteMonthSnapshot(month) else {
+                guard let snapshot = self.remoteMonthSnapshot(month), snapshot.profileKey == query.profileKey,
+                      snapshot.isAuthoritative || (query.allowsLastConfirmed && snapshot.delta != nil) else {
+                    cont.resume(throwing: HomeRemoteMonthUnavailable())
+                    return
+                }
+                guard let delta = snapshot.delta else {
                     cont.resume(returning: nil)
                     return
                 }
@@ -639,15 +1164,16 @@ final class HomeDataProcessingWorker: @unchecked Sendable {
                 ))
             }
         }
-        guard let query, !query.remoteItems.isEmpty, !Task.isCancelled else { return [] }
+        try Task.checkCancellation()
+        guard let result, !result.remoteItems.isEmpty else { return [] }
 
         // Dedup against visible fingerprints only. An asset hidden after backup leaves the default fetch and is
         // indistinguishable from a deleted one (iOS 16+ locks the Hidden album from third-party fetches by
         // default, even with `includeHiddenAssets`), so its remote twin may re-import; suppressing it instead
         // would risk skipping a genuine restore of a deleted asset.
         // Oldest-first so failed downloads retry in a deterministic order across runs.
-        return query.remoteItems
-            .filter { !query.localFingerprintSet.contains($0.assetFingerprint) }
+        return result.remoteItems
+            .filter { !result.localFingerprintSet.contains($0.assetFingerprint) }
             .sorted {
                 if $0.creationDate != $1.creationDate {
                     return $0.creationDate < $1.creationDate

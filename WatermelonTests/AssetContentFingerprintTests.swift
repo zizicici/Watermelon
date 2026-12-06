@@ -64,6 +64,9 @@ final class AssetContentFingerprintTests: XCTestCase {
         try index(edited, id: "edited")
         try index(ordinary, id: "ordinary")
         let before = try repository.fetchAssetFingerprintRecords()
+        let migrationsBefore = try database.read {
+            try String.fetchAll($0, sql: "SELECT identifier FROM grdb_migrations ORDER BY identifier")
+        }
         try database.write { db in
             try db.execute(sql: "DELETE FROM sync_state WHERE stateKey = 'local_asset_fingerprint_version'")
         }
@@ -83,8 +86,7 @@ final class AssetContentFingerprintTests: XCTestCase {
             XCTAssertFalse(try db.tableExists("asset_content_identities"))
             XCTAssertFalse(try db.tableExists("pending_restore_imports"))
             let migrations = try String.fetchAll(db, sql: "SELECT identifier FROM grdb_migrations ORDER BY identifier")
-            XCTAssertEqual(migrations.count, 7)
-            XCTAssertEqual(migrations.last, "v7_background_backup_node_settings")
+            XCTAssertEqual(migrations, migrationsBefore)
             XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM local_assets"), 2)
             XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM local_asset_resources"), edited.count + ordinary.count)
             XCTAssertEqual(try String.fetchOne(db, sql: "PRAGMA integrity_check"), "ok")

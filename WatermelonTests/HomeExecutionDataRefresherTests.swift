@@ -14,12 +14,12 @@ final class HomeExecutionDataRefresherTests: XCTestCase {
             refreshLocalIndex: { _ in [] }
         )
 
-        // T1 (no waiter, modelling an upload-phase scheduleRemoteSync) suspends inside syncRemoteData.
-        refresher.scheduleRemoteSync()
+        let cancelledWaiter = Task { @MainActor in await refresher.syncRemoteDataAndWait() }
         await pollUntil { probe.t1Entered }
 
         // Stop / connection drop: cancel orphans T1 while it is still suspended and nils the task slot.
         refresher.cancel()
+        _ = await cancelledWaiter.value
 
         // New run: registers a waiter; ensureRemoteSyncTask spawns T2 because the slot is nil.
         let waiter = Task { @MainActor in await refresher.syncRemoteDataAndWait() }

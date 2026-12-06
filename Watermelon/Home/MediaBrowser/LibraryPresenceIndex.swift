@@ -6,7 +6,7 @@ actor PresenceRefreshSingleFlight {
         let localGeneration: Int
         let remoteGeneration: Int
         let profileKey: String?
-        let remoteRevision: UInt64
+        let remoteVersion: LibraryRemoteSnapshotSource.Version
     }
 
     enum Outcome: Sendable {
@@ -86,6 +86,7 @@ final class LibraryPresenceIndex: @unchecked Sendable {
         let profileKey: String?
         let seed: HomeBrowserLocalSeed?
         let backedUpFingerprints: Set<Data>
+        var peerMonthPresence: PeerLibraryCatalog.MonthPresence? = nil
     }
 
     enum BackupPresenceVerdict: Equatable, Sendable {
@@ -110,7 +111,8 @@ final class LibraryPresenceIndex: @unchecked Sendable {
         var remoteIsAuthoritative = false
         var remoteIsBuilt = false
         var remoteProfileKey: String?
-        var remoteRevision: UInt64?
+        var remoteVersion: LibraryRemoteSnapshotSource.Version?
+        var peerMonthPresence: PeerLibraryCatalog.MonthPresence?
 
         mutating func invalidateLocal() {
             localIsBuilt = false
@@ -133,23 +135,26 @@ final class LibraryPresenceIndex: @unchecked Sendable {
         }
 
         mutating func commitRemote(
-            projection: RemoteBrowserProjection,
+            facts: PresenceFacts,
+            version: LibraryRemoteSnapshotSource.Version,
             authoritative: Bool,
-            ownerProfileKey: String?
+            ownerProfileKey: String?,
+            peerMonthPresence: PeerLibraryCatalog.MonthPresence?
         ) {
-            remoteFingerprints = projection.remoteFingerprints
-            backedUpFingerprints = projection.backedUpFingerprints
-            completeFingerprints = projection.completeFingerprints
+            remoteFingerprints = facts.remoteFingerprints
+            backedUpFingerprints = facts.backedUpFingerprints
+            completeFingerprints = facts.completeFingerprints
             remoteIsAuthoritative = authoritative
             remoteProfileKey = ownerProfileKey
-            remoteRevision = projection.revision
+            remoteVersion = version
+            self.peerMonthPresence = peerMonthPresence
             remoteIsBuilt = true
         }
 
     }
 
     private let hashIndexRepository: ContentHashIndexRepository
-    private let coordinator: BackupCoordinator
+    private let remoteSource: LibraryRemoteSnapshotSource
     private let inputLoader: LibraryPresenceInputLoader
     // Read live: the connected remote's profile key (nil = disconnected). Presence is relative to it, so a
     // stale / other-profile snapshot must never mark on-device assets as `.both`.
@@ -176,19 +181,20 @@ final class LibraryPresenceIndex: @unchecked Sendable {
         coordinator: BackupCoordinator,
         profileKey: @escaping () -> String?,
         homeLocalSeedProvider: HomeLocalSeedProvider? = nil,
-        homeLocalSeedChanges: ChangeSignal<Void>? = nil
+        homeLocalSeedChanges: ChangeSignal<Void>? = nil,
+        remoteSource: LibraryRemoteSnapshotSource? = nil
     ) {
         self.hashIndexRepository = hashIndexRepository
-        self.coordinator = coordinator
+        self.remoteSource = remoteSource ?? LibraryRemoteSnapshotSource(coordinator: coordinator)
         inputLoader = LibraryPresenceInputLoader(
             hashIndexRepository: hashIndexRepository,
-            coordinator: coordinator
+            coordinator: coordinator, remoteSource: self.remoteSource
         )
         self.profileKey = profileKey
         localIndexChangePublisher = hashIndexRepository.changes
         self.homeLocalSeedProvider = homeLocalSeedProvider
         self.homeLocalSeedChanges = homeLocalSeedChanges
-        remoteSnapshotObserverID = coordinator.remoteSnapshotChanges.addObserver { [weak self] in
+        remoteSnapshotObserverID = self.remoteSource.changes.addObserver { [weak self] in
             self?.upstreamStateChanged(scope: .remote)
         }
         let executionObserver = NotificationCenter.default.addObserver(
@@ -210,7 +216,7 @@ final class LibraryPresenceIndex: @unchecked Sendable {
     deinit {
         observerTokens.forEach { NotificationCenter.default.removeObserver($0) }
         if let indexChangeObserverID { localIndexChangePublisher.removeObserver(indexChangeObserverID) }
-        if let remoteSnapshotObserverID { coordinator.remoteSnapshotChanges.removeObserver(remoteSnapshotObserverID) }
+        if let remoteSnapshotObserverID { self.remoteSource.changes.removeObserver(remoteSnapshotObserverID) }
         if let homeLocalSeedChangeObserverID {
             homeLocalSeedChanges?.removeObserver(homeLocalSeedChangeObserverID)
         }
@@ -245,9 +251,44 @@ final class LibraryPresenceIndex: @unchecked Sendable {
         }
     }
 
+    private struct PresenceFacts: Sendable {
+        let ownerProfileKey: String?
+        let remoteFingerprints: Set<Data>
+        let backedUpFingerprints: Set<Data>
+        let completeFingerprints: Set<Data>
+
+        init(_ projection: RemoteBrowserProjection) {
+            ownerProfileKey = projection.ownerProfileKey
+            remoteFingerprints = projection.remoteFingerprints
+            backedUpFingerprints = projection.backedUpFingerprints
+            completeFingerprints = projection.completeFingerprints
+        }
+
+        init(_ presence: PeerLibraryCatalog.MonthPresence, owner: String?) {
+            ownerProfileKey = owner
+            let indexed = presence.fingerprintsByMonth
+            remoteFingerprints = indexed.values.reduce(into: Set<Data>()) { $0.formUnion($1) }
+            backedUpFingerprints = presence.missingMediaByMonth.isEmpty ? remoteFingerprints :
+                Self.mediaFingerprints(in: indexed, excluding: presence.missingMediaByMonth)
+            completeFingerprints = presence.incompleteByMonth.isEmpty ? remoteFingerprints :
+                Self.mediaFingerprints(in: indexed, excluding: presence.incompleteByMonth)
+        }
+
+        private static func mediaFingerprints(in months: [LibraryMonthKey: Set<Data>],
+                                              excluding excluded: [LibraryMonthKey: Set<Data>]) -> Set<Data> {
+            months.reduce(into: Set<Data>()) { result, entry in
+                if let omissions = excluded[entry.key] {
+                    result.formUnion(entry.value.subtracting(omissions))
+                } else {
+                    result.formUnion(entry.value)
+                }
+            }
+        }
+    }
+
     private struct PresenceProjectionBuild {
         let input: LibraryRemotePresenceInput
-        let projection: RemoteBrowserProjection
+        let facts: PresenceFacts
         let elapsedMs: Double
         let metrics: RemoteBrowserProjectionMetrics?
     }
@@ -263,12 +304,12 @@ final class LibraryPresenceIndex: @unchecked Sendable {
 
     private func refreshOutcome(notifyOnCommit: Bool) async -> PresenceRefreshSingleFlight.Outcome {
         let currentKey = profileKey()
-        let currentRevision = coordinator.currentSnapshotRevision()
+        let currentVersion = remoteSource.version()
         let key = PresenceRefreshSingleFlight.Key(
             localGeneration: lock.withLock { localGeneration },
             remoteGeneration: lock.withLock { remoteGeneration },
             profileKey: currentKey,
-            remoteRevision: currentRevision
+            remoteVersion: currentVersion
         )
         let result = await refreshSingleFlight.run(
             key: key,
@@ -293,7 +334,8 @@ final class LibraryPresenceIndex: @unchecked Sendable {
             homeSeed: HomeBrowserLocalSeed?,
             needsLocal: Bool,
             needsRemote: Bool,
-            backedUpFingerprints: Set<Data>
+            backedUpFingerprints: Set<Data>,
+            peerMonthPresence: PeerLibraryCatalog.MonthPresence?
         )? = lock.withLock {
             guard localGeneration == key.localGeneration,
                   remoteGeneration == key.remoteGeneration else { return nil }
@@ -302,16 +344,19 @@ final class LibraryPresenceIndex: @unchecked Sendable {
                 !state.localIsBuilt || state.localProfileKey != key.profileKey,
                 !isRemoteStateCurrentLocked(
                     profileKey: key.profileKey,
-                    revision: key.remoteRevision
+                    version: key.remoteVersion
                 ),
-                state.backedUpFingerprints
+                state.backedUpFingerprints,
+                state.peerMonthPresence
             )
         }
         guard let refreshContext else { return .failed }
         if !refreshContext.needsLocal, !refreshContext.needsRemote {
+            guard remoteSource.version() == key.remoteVersion else { return .failed }
             MediaBrowserLoadTrace.emit("presenceCacheHit", context: trace, startedAt: startedAt)
             return .current(BrowserLocalProjectionInput(profileKey: key.profileKey,
-                seed: refreshContext.homeSeed, backedUpFingerprints: refreshContext.backedUpFingerprints))
+                seed: refreshContext.homeSeed, backedUpFingerprints: refreshContext.backedUpFingerprints,
+                peerMonthPresence: refreshContext.peerMonthPresence))
         }
 
         var homeSeed = refreshContext.homeSeed
@@ -346,7 +391,7 @@ final class LibraryPresenceIndex: @unchecked Sendable {
             "presenceBuild",
             context: trace,
             startedAt: buildStartedAt,
-            details: "local=\(localCount) localSource=\(localSource) months=\(remoteBuild?.input.monthCount ?? 0) remote=\(remoteBuild?.projection.remoteFingerprints.count ?? 0) backedUp=\(remoteBuild?.projection.backedUpFingerprints.count ?? 0) dbMs=\(String(format: "%.1f", databaseMs)) snapshotMs=\(String(format: "%.1f", remoteBuild?.input.snapshotMs ?? 0.0)) projectMs=\(String(format: "%.1f", remoteBuild?.elapsedMs ?? 0.0))\(Self.projectionMetricsDetails(remoteBuild?.metrics))"
+            details: "local=\(localCount) localSource=\(localSource) months=\(remoteBuild?.input.monthCount ?? 0) remote=\(remoteBuild?.facts.remoteFingerprints.count ?? 0) backedUp=\(remoteBuild?.facts.backedUpFingerprints.count ?? 0) dbMs=\(String(format: "%.1f", databaseMs)) snapshotMs=\(String(format: "%.1f", remoteBuild?.input.snapshotMs ?? 0.0)) projectMs=\(String(format: "%.1f", remoteBuild?.elapsedMs ?? 0.0))\(Self.projectionMetricsDetails(remoteBuild?.metrics))"
         )
         let committed = commitPresenceComponents(
             localInput: localInput,
@@ -356,7 +401,7 @@ final class LibraryPresenceIndex: @unchecked Sendable {
             expectedRemoteGeneration: key.remoteGeneration,
             expectedProfileKey: key.profileKey,
             liveProfileKey: profileKey(),
-            liveRemoteRevision: coordinator.currentSnapshotRevision()
+            liveRemoteVersion: remoteSource.version()
         )
         MediaBrowserLoadTrace.emit(
             "presenceCommit",
@@ -366,10 +411,11 @@ final class LibraryPresenceIndex: @unchecked Sendable {
         )
         guard !Task.isCancelled, profileKey() == key.profileKey else { return .failed }
         if let remoteBuild,
-           !RemoteSnapshotOwnership.matches(ownerProfileKey: remoteBuild.projection.ownerProfileKey,
+           !RemoteSnapshotOwnership.matches(ownerProfileKey: remoteBuild.facts.ownerProfileKey,
                                             expectedProfileKey: key.profileKey) { return .failed }
         let projection = BrowserLocalProjectionInput(profileKey: key.profileKey, seed: resolvedHomeSeed,
-            backedUpFingerprints: remoteBuild?.projection.backedUpFingerprints ?? refreshContext.backedUpFingerprints)
+            backedUpFingerprints: remoteBuild?.facts.backedUpFingerprints ?? refreshContext.backedUpFingerprints,
+            peerMonthPresence: remoteBuild == nil ? refreshContext.peerMonthPresence : remoteBuild?.input.peerMonthPresence)
         return committed ? .committed(projection) : .captured(projection)
     }
 
@@ -380,7 +426,7 @@ final class LibraryPresenceIndex: @unchecked Sendable {
         let monthGroupingTimeZone = MonthGroupingTimeZonePreference.frozenCurrent()
         let photoAuthorization = PHPhotoLibrary.authorizationStatus(for: .readWrite)
         let currentKey = profileKey()
-        guard let remoteInput = await inputLoader.loadRemote(profileKey: currentKey) else {
+        guard let remoteInput = await inputLoader.loadRemote(profileKey: currentKey), remoteInput.peerMonthPresence == nil else {
             MediaBrowserLoadTrace.emit("remoteSharedCancelled", context: trace, startedAt: startedAt)
             return nil
         }
@@ -401,7 +447,7 @@ final class LibraryPresenceIndex: @unchecked Sendable {
                 !state.localIsBuilt || state.localProfileKey != currentKey,
                 !isRemoteStateCurrentLocked(
                     profileKey: currentKey,
-                    revision: remoteInput.state.revision
+                    version: remoteInput.version
                 ),
                 state.localIDByFingerprint,
                 state.homeLocalSeed,
@@ -509,7 +555,7 @@ final class LibraryPresenceIndex: @unchecked Sendable {
         let presenceBuild = buildContext.needsPresence
             ? PresenceProjectionBuild(
                 input: remoteInput,
-                projection: projection,
+                facts: PresenceFacts(projection),
                 elapsedMs: projectionResult.elapsedMs,
                 metrics: projectionResult.metrics
             )
@@ -522,7 +568,7 @@ final class LibraryPresenceIndex: @unchecked Sendable {
             expectedRemoteGeneration: buildContext.remoteGeneration,
             expectedProfileKey: currentKey,
             liveProfileKey: profileKey(),
-            liveRemoteRevision: coordinator.currentSnapshotRevision()
+            liveRemoteVersion: remoteSource.version()
         )
         guard !Task.isCancelled,
               PHPhotoLibrary.authorizationStatus(for: .readWrite) == photoAuthorization,
@@ -546,6 +592,14 @@ final class LibraryPresenceIndex: @unchecked Sendable {
     ) async -> PresenceProjectionBuild? {
         guard let input = await inputLoader.loadRemote(profileKey: profileKey) else { return nil }
         let startedAt = CFAbsoluteTimeGetCurrent()
+        if let peer = input.peerMonthPresence {
+            let facts = await withCancellableDetachedValue(priority: .userInitiated) {
+                PresenceFacts(peer, owner: input.state.profileKey)
+            }
+            guard !Task.isCancelled else { return nil }
+            return PresenceProjectionBuild(input: input, facts: facts,
+                elapsedMs: (CFAbsoluteTimeGetCurrent() - startedAt) * 1_000, metrics: nil)
+        }
         var metrics: RemoteBrowserProjectionMetrics?
         let projection = await RemoteBrowserAssetBuilder.buildProjectionConcurrently(
             from: input.state,
@@ -557,7 +611,7 @@ final class LibraryPresenceIndex: @unchecked Sendable {
         guard let projection else { return nil }
         return PresenceProjectionBuild(
             input: input,
-            projection: projection,
+            facts: PresenceFacts(projection),
             elapsedMs: (CFAbsoluteTimeGetCurrent() - startedAt) * 1_000,
             metrics: metrics
         )
@@ -571,7 +625,7 @@ final class LibraryPresenceIndex: @unchecked Sendable {
         expectedRemoteGeneration: Int,
         expectedProfileKey: String?,
         liveProfileKey: String?,
-        liveRemoteRevision: UInt64
+        liveRemoteVersion: LibraryRemoteSnapshotSource.Version
     ) -> Bool {
         guard liveProfileKey == expectedProfileKey else { return false }
         return lock.withLock {
@@ -588,43 +642,46 @@ final class LibraryPresenceIndex: @unchecked Sendable {
 
             if let remoteBuild {
                 guard remoteGeneration == expectedRemoteGeneration,
-                      remoteBuild.projection.revision == liveRemoteRevision else { return false }
+                      remoteBuild.input.version == liveRemoteVersion else { return false }
                 if state.remoteIsBuilt,
                    state.remoteProfileKey == expectedProfileKey,
-                   let committedRevision = state.remoteRevision,
-                   committedRevision > remoteBuild.projection.revision {
+                   let committedVersion = state.remoteVersion,
+                   committedVersion.sourceGeneration == liveRemoteVersion.sourceGeneration,
+                   committedVersion.revision > liveRemoteVersion.revision {
                     return false
                 }
                 state.commitRemote(
-                    projection: remoteBuild.projection,
+                    facts: remoteBuild.facts,
+                    version: remoteBuild.input.version,
                     authoritative: remoteBuild.input.isAuthoritative,
-                    ownerProfileKey: remoteBuild.projection.ownerProfileKey
+                    ownerProfileKey: remoteBuild.facts.ownerProfileKey,
+                    peerMonthPresence: remoteBuild.input.peerMonthPresence
                 )
             } else if remoteGeneration != expectedRemoteGeneration ||
                         !isRemoteStateCurrentLocked(
                             profileKey: expectedProfileKey,
-                            revision: liveRemoteRevision
+                            version: liveRemoteVersion
                         ) {
                 return false
             }
             return state.localIsBuilt &&
                 isRemoteStateCurrentLocked(
                     profileKey: expectedProfileKey,
-                    revision: liveRemoteRevision
+                    version: liveRemoteVersion
                 )
         }
     }
 
     private func isRemoteStateCurrentLocked(
         profileKey: String?,
-        revision: UInt64
+        version: LibraryRemoteSnapshotSource.Version
     ) -> Bool {
         Self.remoteStateIsCurrent(
             isBuilt: state.remoteIsBuilt,
             ownerProfileKey: state.remoteProfileKey,
             expectedProfileKey: profileKey,
-            committedRevision: state.remoteRevision,
-            liveRevision: revision
+            committedVersion: state.remoteVersion,
+            liveVersion: version
         )
     }
 
@@ -632,15 +689,15 @@ final class LibraryPresenceIndex: @unchecked Sendable {
         isBuilt: Bool,
         ownerProfileKey: String?,
         expectedProfileKey: String?,
-        committedRevision: UInt64?,
-        liveRevision: UInt64
+        committedVersion: LibraryRemoteSnapshotSource.Version?,
+        liveVersion: LibraryRemoteSnapshotSource.Version
     ) -> Bool {
         isBuilt &&
             RemoteSnapshotOwnership.matches(
                 ownerProfileKey: ownerProfileKey,
                 expectedProfileKey: expectedProfileKey
             ) &&
-            committedRevision == liveRevision
+            committedVersion == liveVersion
     }
 
     private func loadHomeLocalSeed(trace: MediaBrowserLoadTrace.Context?) async -> HomeBrowserLocalSeed? {
@@ -964,9 +1021,9 @@ final class LibraryPresenceIndex: @unchecked Sendable {
     // from backup" and viewer/More visibility.
     func isOnRemote(_ fingerprint: Data) -> Bool {
         let currentKey = profileKey()
-        let revision = coordinator.currentSnapshotRevision()
+        let version = remoteSource.version()
         return lock.withLock {
-            isRemoteStateCurrentLocked(profileKey: currentKey, revision: revision) &&
+            isRemoteStateCurrentLocked(profileKey: currentKey, version: version) &&
                 state.remoteIsAuthoritative &&
                 state.remoteFingerprints.contains(fingerprint)
         }
@@ -986,9 +1043,9 @@ final class LibraryPresenceIndex: @unchecked Sendable {
     func remoteLivePresence(_ fingerprint: Data) async -> RemoteLivePresence {
         if isOnRemote(fingerprint) { return .present }
         let currentKey = profileKey()
-        let coordinator = coordinator
+        let remoteSource = remoteSource
         return await withCancellableDetachedValue(priority: .userInitiated) {
-            let live = coordinator.snapshotContainsAssetFingerprint(fingerprint)
+            let live = remoteSource.contains(fingerprint)
             return Self.classifyLivePresence(contains: live.contains, liveProfileKey: live.profileKey, currentKey: currentKey)
         }
     }
@@ -1007,20 +1064,20 @@ final class LibraryPresenceIndex: @unchecked Sendable {
     // after the build (e.g. a mid-flight in-place sync): set-absence is then "unknown", not "gone".
     var isRemotePresenceCurrent: Bool {
         let currentKey = profileKey()
-        let revision = coordinator.currentSnapshotRevision()
+        let version = remoteSource.version()
         return lock.withLock {
-            isRemoteStateCurrentLocked(profileKey: currentKey, revision: revision) && state.remoteIsAuthoritative
+            isRemoteStateCurrentLocked(profileKey: currentKey, version: version) && state.remoteIsAuthoritative
         }
     }
 
     func backupPresenceVerdict(_ fingerprint: Data) -> BackupPresenceVerdict {
         let currentKey = profileKey()
-        let revision = coordinator.currentSnapshotRevision()
+        let version = remoteSource.version()
         return lock.withLock {
             Self.classifyBackupPresence(
                 isCurrent: isRemoteStateCurrentLocked(
                     profileKey: currentKey,
-                    revision: revision
+                    version: version
                 ),
                 isAuthoritative: state.remoteIsAuthoritative,
                 isComplete: state.completeFingerprints.contains(fingerprint),
@@ -1034,11 +1091,11 @@ final class LibraryPresenceIndex: @unchecked Sendable {
     ) -> [Data: BackupPresenceVerdict] {
         let requested = Set(fingerprints)
         let currentKey = profileKey()
-        let revision = coordinator.currentSnapshotRevision()
+        let version = remoteSource.version()
         return lock.withLock {
             let isCurrent = isRemoteStateCurrentLocked(
                 profileKey: currentKey,
-                revision: revision
+                version: version
             )
             var result: [Data: BackupPresenceVerdict] = [:]
             result.reserveCapacity(requested.count)
@@ -1056,17 +1113,14 @@ final class LibraryPresenceIndex: @unchecked Sendable {
 
     func browserLocalProjectionInput() -> BrowserLocalProjectionInput {
         let currentKey = profileKey()
-        let revision = coordinator.currentSnapshotRevision()
+        let version = remoteSource.version()
         return lock.withLock {
+            let remoteIsCurrent = isRemoteStateCurrentLocked(profileKey: currentKey, version: version)
             return BrowserLocalProjectionInput(
                 profileKey: currentKey,
                 seed: state.localIsBuilt ? state.homeLocalSeed : nil,
-                backedUpFingerprints: isRemoteStateCurrentLocked(
-                    profileKey: currentKey,
-                    revision: revision
-                )
-                    ? state.backedUpFingerprints
-                    : []
+                backedUpFingerprints: remoteIsCurrent ? state.backedUpFingerprints : [],
+                peerMonthPresence: remoteIsCurrent ? state.peerMonthPresence : nil
             )
         }
     }
@@ -1090,9 +1144,9 @@ final class LibraryPresenceIndex: @unchecked Sendable {
     // against the live one catches the window the stored flag alone would miss.
     var isRemotePresenceAuthoritative: Bool {
         let currentKey = profileKey()
-        let revision = coordinator.currentSnapshotRevision()
+        let version = remoteSource.version()
         return lock.withLock {
-            isRemoteStateCurrentLocked(profileKey: currentKey, revision: revision) &&
+            isRemoteStateCurrentLocked(profileKey: currentKey, version: version) &&
                 state.remoteIsAuthoritative
         }
     }

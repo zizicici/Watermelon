@@ -42,6 +42,8 @@ final class AppCacheManager: @unchecked Sendable {
         var documents: URL? = nil
         var library: URL? = nil
         var database: URL? = nil
+        var restoreStaging: URL? = nil
+        var peerTransfers: URL? = nil
 
         var stagedFiles: URL { temporary.appendingPathComponent("MediaDrop", isDirectory: true) }
     }
@@ -67,7 +69,9 @@ final class AppCacheManager: @unchecked Sendable {
         ],
         documents: URL.documentsDirectory,
         library: URL.libraryDirectory,
-        database: DatabaseManager.defaultDatabaseURL()
+        database: DatabaseManager.defaultDatabaseURL(),
+        restoreStaging: RestoreStagingStore.rootDirectory,
+        peerTransfers: PeerTransferDiskStore.rootDirectory
     ), thumbnailClearer: { await MediaThumbnailCache.clearIncludingLegacyCache() })
 
     private struct Identity: Hashable {
@@ -85,28 +89,38 @@ final class AppCacheManager: @unchecked Sendable {
 
     private let locations: Locations
     private let access = LocalCacheFileAccess.shared
+    private let temporarySessionRoots: [String]
     private let previousTemporaryFiles: [URL: File]
-    private let previousLinkedImportFiles: Set<URL>
+    private let previousLinkedTemporaryFiles: Set<URL>
     private let previousStagingSessions: [URL: Identity]
     private let thumbnailClearer: (@Sendable () async -> Void)?
 
     init(locations: Locations, thumbnailClearer: (@Sendable () async -> Void)? = nil) {
         self.locations = locations
         self.thumbnailClearer = thumbnailClearer
+        var roots = [locations.restoreStaging].compactMap { $0 }
+        if let peerTransfers = locations.peerTransfers {
+            roots += [peerTransfers.appendingPathComponent("incoming"), peerTransfers.appendingPathComponent("outgoing")]
+        }
+        temporarySessionRoots = roots.map { $0.standardizedFileURL.path }
         // Capture before any producers start; copied media can retain dates from years ago.
         let temporary = Self.children(of: locations.temporary)
-        var linkedImportFiles: Set<URL> = []
-        previousTemporaryFiles = Dictionary(uniqueKeysWithValues: temporary.compactMap { url in
+        let peerFiles = temporary.filter { url in
+            Self.isPeerLibraryDirectory(url.lastPathComponent)
+                && (try? FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType) == .typeDirectory
+        }.flatMap { Self.children(of: $0) }
+        var linkedTemporaryFiles: Set<URL> = []
+        previousTemporaryFiles = Dictionary(uniqueKeysWithValues: (temporary + peerFiles).compactMap { url in
             guard Self.isOwnedTemporaryFile(url.lastPathComponent),
                   let file = try? Self.file(at: url) else { return nil }
-            if url.lastPathComponent.hasPrefix("imp_"),
+            if url.lastPathComponent.hasPrefix("imp_") || Self.isPeerLibraryDirectory(url.deletingLastPathComponent().lastPathComponent),
                let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
                let references = attributes[.referenceCount] as? NSNumber, references.intValue > 1 {
-                linkedImportFiles.insert(url)
+                linkedTemporaryFiles.insert(url)
             }
             return (url, file)
         })
-        previousLinkedImportFiles = linkedImportFiles
+        previousLinkedTemporaryFiles = linkedTemporaryFiles
         previousStagingSessions = Dictionary(uniqueKeysWithValues: Self.children(of: locations.stagedFiles).compactMap { url in
             guard UUID(uuidString: url.lastPathComponent) != nil,
                   let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
@@ -279,7 +293,7 @@ final class AppCacheManager: @unchecked Sendable {
         switch category {
         case .thumbnails: return locations.thumbnails
         case .originals: return [locations.originals]
-        case .temporaryFiles: return [locations.temporary]
+        case .temporaryFiles: return [locations.temporary, locations.peerTransfers].compactMap { $0 }
         case .stagedFiles: return [locations.stagedFiles]
         case .executionLogs: return [locations.executionLogs]
         case .localData: return locations.localData
@@ -293,6 +307,7 @@ final class AppCacheManager: @unchecked Sendable {
     ) {
         guard !Task.isCancelled else { return }
         if category == .otherData && isClassifiedDirectory(directory) { return }
+        let isSessionTemporary = category == .temporaryFiles && isTemporarySessionPath(directory)
         do {
             let attributes = try FileManager.default.attributesOfItem(atPath: directory.path)
             guard attributes[.type] as? FileAttributeType == .typeDirectory else {
@@ -306,10 +321,10 @@ final class AppCacheManager: @unchecked Sendable {
                 do {
                     let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
                     if attributes[.type] as? FileAttributeType == .typeDirectory {
-                        if category != .temporaryFiles {
+                        if category != .temporaryFiles || isSessionTemporary || shouldScanTemporaryDirectory(url) {
                             collect(url, category: category, files: &files, hasErrors: &hasErrors, onError: onError)
                         }
-                    } else if let file = try Self.file(at: url), accepts(file, category: category) {
+                    } else if let file = try Self.file(at: url), isSessionTemporary || accepts(file, category: category) {
                         files.append(file)
                     }
                 } catch {
@@ -329,9 +344,10 @@ final class AppCacheManager: @unchecked Sendable {
 
     private func accepts(_ file: File, category: Category) -> Bool {
         switch category {
-        case .temporaryFiles: return Self.isOwnedTemporaryFile(file.url.lastPathComponent)
+        case .temporaryFiles:
+            return isStandardTemporaryDirectory(file.url.deletingLastPathComponent()) && Self.isOwnedTemporaryFile(file.url.lastPathComponent)
         case .otherData:
-            if file.url.deletingLastPathComponent().standardizedFileURL.path == locations.temporary.standardizedFileURL.path {
+            if isStandardTemporaryDirectory(file.url.deletingLastPathComponent()) {
                 return !Self.isOwnedTemporaryFile(file.url.lastPathComponent)
             }
             return true
@@ -345,10 +361,11 @@ final class AppCacheManager: @unchecked Sendable {
         case .executionLogs:
             return file.url.pathExtension == "log" || file.url.lastPathComponent.hasSuffix(".restore-trace.jsonl")
         case .temporaryFiles:
+            if isTemporarySessionPath(file.url.deletingLastPathComponent()) { return true }
             guard let previous = previousTemporaryFiles[file.url] else { return false }
             if previous == file { return true }
-            // A cache LRU touch also changes old import aliases' modification dates.
-            return previousLinkedImportFiles.contains(file.url)
+            // Cache LRU touches also change old temporary links' modification dates.
+            return previousLinkedTemporaryFiles.contains(file.url)
                 && previous.identity == file.identity && previous.bytes == file.bytes
         case .stagedFiles:
             let session = file.url.deletingLastPathComponent()
@@ -361,12 +378,35 @@ final class AppCacheManager: @unchecked Sendable {
     }
 
     private func isClassifiedDirectory(_ url: URL) -> Bool {
+        if isTemporarySessionPath(url) { return true }
         let path = url.standardizedFileURL.path
         return Category.allCases.filter { $0 != .temporaryFiles && $0 != .otherData }.contains { category in
             roots(for: category).contains { root in
                 let rootPath = root.standardizedFileURL.path
                 return path == rootPath || path.hasPrefix(rootPath + "/")
             }
+        }
+    }
+
+    private func shouldScanTemporaryDirectory(_ url: URL) -> Bool {
+        temporarySessionRoots.contains(url.standardizedFileURL.path) || isTemporarySessionPath(url) || isStandardTemporaryDirectory(url)
+    }
+
+    private func isStandardTemporaryDirectory(_ url: URL) -> Bool {
+        let directory = url.standardizedFileURL
+        let temporary = locations.temporary.standardizedFileURL
+        return directory == temporary || (directory.deletingLastPathComponent() == temporary
+            && Self.isPeerLibraryDirectory(directory.lastPathComponent))
+    }
+
+    private func isTemporarySessionPath(_ url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        return temporarySessionRoots.contains { root in
+            let prefix = root + "/"
+            guard path.hasPrefix(prefix), let session = path.dropFirst(prefix.count).split(separator: "/", maxSplits: 1).first else {
+                return false
+            }
+            return UUID(uuidString: String(session)) != nil
         }
     }
 
@@ -397,6 +437,10 @@ final class AppCacheManager: @unchecked Sendable {
 
     static func isOwnedTemporaryFile(_ name: String) -> Bool {
         ownedTemporaryPattern.firstMatch(in: name, range: NSRange(name.startIndex..., in: name)) != nil
+    }
+
+    private static func isPeerLibraryDirectory(_ name: String) -> Bool {
+        name.hasPrefix("PeerLibrary-") && UUID(uuidString: String(name.dropFirst("PeerLibrary-".count))) != nil
     }
 
     private static let ownedTemporaryPattern: NSRegularExpression = {

@@ -17,7 +17,8 @@ final class SelectionControllerTests: XCTestCase {
             isSelectable: { state.selectable },
             isRemoteSelectionAllowed: { state.remoteAllowed },
             isRemoteReady: { state.remoteReady },
-            sections: { state.sections }
+            sections: { state.sections },
+            committedRow: { month in state.sections.lazy.flatMap(\.rows).first { $0.month == month } }
         ))
     }
 

@@ -160,6 +160,14 @@ final class DatabaseManager: @unchecked Sendable {
             }
         }
 
+        migrator.registerMigration("v8_local_asset_fingerprint_lookup") { db in
+            try db.execute(sql: """
+                CREATE INDEX idx_local_assets_fingerprint_lookup
+                ON local_assets(assetFingerprint, updatedAt DESC, assetLocalIdentifier)
+                WHERE assetFingerprint IS NOT NULL
+                """)
+        }
+
         return migrator
     }
 
@@ -217,6 +225,9 @@ final class DatabaseManager: @unchecked Sendable {
 
     func setBackgroundBackupEnabled(_ enabled: Bool, profileID: Int64) throws {
         try write { db in
+            if enabled, let profile = try ServerProfileRecord.fetchOne(db, key: profileID), !profile.supportsRepositoryStorage {
+                throw RemoteStorageClientError.unsupportedStorageType(profile.storageType)
+            }
             try db.execute(
                 sql: """
                 UPDATE \(ServerProfileRecord.databaseTableName)
@@ -317,11 +328,20 @@ final class DatabaseManager: @unchecked Sendable {
         }
     }
 
+    private static var backgroundBackupProfiles: QueryInterfaceRequest<ServerProfileRecord> {
+        ServerProfileRecord
+            .filter(StorageType.repositoryStorageTypes.map(\.rawValue).contains(Column("storageType")))
+            .filter(Column("storageType") != StorageType.externalVolume.rawValue)
+    }
+
+    func fetchBackgroundBackupEligibleProfiles() throws -> [ServerProfileRecord] {
+        try read { db in try Self.backgroundBackupProfiles.fetchAll(db) }
+    }
+
     func fetchBackgroundBackupEnabledProfiles() throws -> [ServerProfileRecord] {
         try read { db in
-            try ServerProfileRecord
+            try Self.backgroundBackupProfiles
                 .filter(Column("backgroundBackupEnabled") == true)
-                .filter(Column("storageType") != StorageType.externalVolume.rawValue)
                 .fetchAll(db)
         }
     }
@@ -544,11 +564,40 @@ final class DatabaseManager: @unchecked Sendable {
         }
     }
 
+    func updateIOSDeviceIdentity(profileID: Int64, expected: ServerProfileRecord, verifiedPeerID: String) throws -> ServerProfileRecord {
+        guard IOSDeviceConnectionParams.validPeerID(verifiedPeerID), let expectedParams = expected.iosDeviceParams else {
+            throw RemoteStorageClientError.invalidConfiguration
+        }
+        return try write { db in
+            guard var live = try ServerProfileRecord.fetchOne(db, key: profileID),
+                  let params = live.iosDeviceParams, params == expectedParams,
+                  live.credentialRef == expected.credentialRef,
+                  params.peerID.map({ $0 == verifiedPeerID }) ?? true else {
+                throw RemoteStorageClientError.invalidConfiguration
+            }
+            if params.peerID == verifiedPeerID { return live }
+            live.connectionParams = try ServerProfileRecord.encodedConnectionParams(IOSDeviceConnectionParams(
+                method: params.method, locator: params.locator, peerID: verifiedPeerID))
+            live.updatedAt = Date()
+            try live.save(db)
+            return live
+        }
+    }
+
     private static func ensureNoCanonicalDuplicate(
         _ profile: ServerProfileRecord,
         excludingProfileID: Int64?,
         db: Database
     ) throws {
+        if profile.resolvedStorageType == .iosDevice {
+            guard let identity = profile.duplicateIdentity else { throw RemoteStorageClientError.invalidConfiguration }
+            let candidates = try ServerProfileRecord.filter(Column("storageType") == StorageType.iosDevice.rawValue).fetchAll(db)
+            if candidates.contains(where: { $0.id != excludingProfileID && $0.duplicateIdentity == identity }) {
+                throw NSError(domain: "DatabaseManager", code: 409,
+                    userInfo: [NSLocalizedDescriptionKey: duplicateProfileMessage(for: .iosDevice)])
+            }
+            return
+        }
         if profile.resolvedStorageType != .externalVolume,
            profile.canonicalConnection == nil {
             throw RemoteStorageClientError.invalidConfiguration
@@ -569,6 +618,7 @@ final class DatabaseManager: @unchecked Sendable {
 
     private static func duplicateProfileMessage(for storageType: StorageType) -> String {
         switch storageType {
+        case .iosDevice: return String(localized: "peer.saved.duplicate")
         case .smb:
             return String(localized: "auth.smb.save.duplicateConfig")
         case .webdav:
@@ -622,8 +672,14 @@ final class DatabaseManager: @unchecked Sendable {
         return result
     }
 
-    func deleteServerProfile(id: Int64, remainingProfileIDs: [Int64]? = nil) throws {
+    func deleteServerProfile(id: Int64, remainingProfileIDs: [Int64]? = nil, revokeIncomingIOSDevice: Bool = false) throws {
         try write { db in
+            if revokeIncomingIOSDevice {
+                guard let profile = try ServerProfileRecord.fetchOne(db, key: id), let params = profile.iosDeviceParams else {
+                    throw RemoteStorageClientError.invalidConfiguration
+                }
+                _ = try SyncStateRecord.deleteOne(db, key: Self.incomingAuthorizationKey(params.method, params.locator))
+            }
             _ = try ServerProfileRecord.deleteOne(db, key: id)
             if let active = try SyncStateRecord.fetchOne(db, key: "active_server_profile_id"),
                Int64(active.stateValue) == id {
@@ -637,6 +693,49 @@ final class DatabaseManager: @unchecked Sendable {
                     )
                 }
             }
+        }
+    }
+
+    private static func incomingAuthorizationKey(_ method: IOSDeviceConnectionMethod, _ locator: String) -> String {
+        "peer.device.incoming.v1." + Data("\(method.rawValue):\(locator)".utf8).base64EncodedString()
+    }
+
+    func incomingIOSDeviceAuthorization(method: IOSDeviceConnectionMethod, locator: String) throws -> IOSDeviceIncomingAuthorization? {
+        guard let value = try syncStateValue(for: Self.incomingAuthorizationKey(method, locator)) else { return nil }
+        return try JSONDecoder().decode(IOSDeviceIncomingAuthorization.self, from: Data(value.utf8))
+    }
+
+    func incomingIOSDeviceAuthorizations() throws -> [IOSDeviceIncomingAuthorization] {
+        try read { db in
+            let values = try String.fetchAll(db, sql: "SELECT stateValue FROM sync_state WHERE stateKey GLOB 'peer.device.incoming.v1.*' ORDER BY updatedAt DESC, stateKey")
+            return try values.map { try JSONDecoder().decode(IOSDeviceIncomingAuthorization.self, from: Data($0.utf8)) }
+        }
+    }
+
+    func revokeIncomingIOSDevice(_ authorization: IOSDeviceIncomingAuthorization) throws {
+        let key = Self.incomingAuthorizationKey(authorization.method, authorization.locator)
+        try write { db in
+            guard let value = try SyncStateRecord.fetchOne(db, key: key)?.stateValue,
+                  try JSONDecoder().decode(IOSDeviceIncomingAuthorization.self, from: Data(value.utf8)).peerID == authorization.peerID else { return }
+            _ = try SyncStateRecord.deleteOne(db, key: key)
+        }
+    }
+
+    func authorizeIncomingIOSDevice(_ authorization: IOSDeviceIncomingAuthorization, reusingAuthorization: Bool) throws {
+        let params = IOSDeviceConnectionParams(method: authorization.method, locator: authorization.locator, peerID: authorization.peerID)
+        try params.validate()
+        let key = Self.incomingAuthorizationKey(params.method, params.locator)
+        try write { db in
+            if let value = try SyncStateRecord.fetchOne(db, key: key)?.stateValue {
+                let existing = try JSONDecoder().decode(IOSDeviceIncomingAuthorization.self, from: Data(value.utf8))
+                guard existing.peerID == authorization.peerID else { throw RemoteStorageClientError.invalidConfiguration }
+                if existing == authorization { return }
+            } else if reusingAuthorization {
+                throw RemoteStorageClientError.invalidConfiguration
+            }
+            let value = String(decoding: try JSONEncoder().encode(authorization), as: UTF8.self)
+            var record = SyncStateRecord(stateKey: key, stateValue: value, updatedAt: Date())
+            try record.save(db)
         }
     }
 

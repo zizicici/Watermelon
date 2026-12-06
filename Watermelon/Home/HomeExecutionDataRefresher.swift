@@ -47,11 +47,6 @@ final class HomeExecutionDataRefresher {
         return pendingChangedMonths
     }
 
-    func scheduleRemoteSync() {
-        remoteSyncRequested = true
-        ensureRemoteSyncTask()
-    }
-
     func syncRemoteDataAndWait() async -> Set<LibraryMonthKey> {
         let waiterID = UUID()
         return await withTaskCancellationHandler {

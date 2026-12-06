@@ -515,7 +515,7 @@ final class MonthFlushRecoveryTests: XCTestCase {
         let unmark = await resumeUnmark(in: eventStream)
         XCTAssertEqual(unmark?.ids, ["asset-a"], "must un-mark the month's uncommitted assets for resume")
         XCTAssertEqual(unmark?.failedCount, 0, "a clean pause un-marks without reporting failures")
-        let cachedMonth = remoteIndex.snapshotCache.monthRawData(for: LibraryMonthKey(year: year, month: month))
+        let cachedMonth = remoteIndex.snapshotCache.monthSnapshot(for: LibraryMonthKey(year: year, month: month)).delta
         XCTAssertEqual(cachedMonth?.resources, [committed])
         XCTAssertTrue(remoteIndex.snapshotCache.requiresReconciliation)
     }

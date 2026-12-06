@@ -62,10 +62,16 @@ struct MediaBrowserContent: Sendable {
 
     let sections: [MediaBrowserSection]
     let localFingerprintAliases: [String: Data]
+    let localFingerprintAliasMonths: [String: LibraryMonthKey]
+    let isCurrent: @Sendable () -> Bool
 
-    init(sections: [MediaBrowserSection], localFingerprintAliases: [String: Data] = [:]) {
+    init(sections: [MediaBrowserSection], localFingerprintAliases: [String: Data] = [:],
+         localFingerprintAliasMonths: [String: LibraryMonthKey] = [:],
+         isCurrent: @escaping @Sendable () -> Bool = { true }) {
         self.sections = sections
         self.localFingerprintAliases = localFingerprintAliases
+        self.localFingerprintAliasMonths = localFingerprintAliasMonths
+        self.isCurrent = isCurrent
     }
 
     var itemCount: Int {
@@ -136,6 +142,24 @@ protocol MediaBrowserSource: AnyObject, Sendable {
     func metadata(for item: MediaBrowserItem) async -> MediaMetadataDocument?
 
     func shutdown() async
+}
+
+struct PreparedRemoteMediaContent: Sendable {
+    let fingerprints: Set<Data>
+    var fingerprintsByMonth: [LibraryMonthKey: Set<Data>]? = nil
+    let monthGroupingTimeZone: MonthGroupingTimeZonePreference
+    let load: @Sendable () async -> MediaBrowserLoadResult
+}
+
+enum RemoteMediaPreparation: Sendable {
+    case ready(PreparedRemoteMediaContent)
+    case stale
+    case cancelled
+}
+
+protocol RemoteLibraryMediaSource: MediaBrowserSource {
+    func prepareForMerge() async -> RemoteMediaPreparation
+    func currentLocalHandle(for item: MediaBrowserItem) -> String?
 }
 
 extension MediaBrowserSource {

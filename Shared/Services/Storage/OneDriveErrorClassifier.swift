@@ -3,11 +3,13 @@ import Foundation
 nonisolated enum OneDriveErrorClassifier {
     static let errorDomain = "OneDriveClient"
     static let codeKey = "OneDriveErrorCode"
+    private static let contentDownloadKey = "OneDriveContentDownload"
 
     static func makeServiceError(
         statusCode: Int,
         code: String?,
-        message: String?
+        message: String?,
+        isContentDownload: Bool = false
     ) -> NSError {
         var userInfo: [String: Any] = [
             NSLocalizedDescriptionKey: message ?? String.localizedStringWithFormat(
@@ -16,7 +18,12 @@ nonisolated enum OneDriveErrorClassifier {
             )
         ]
         if let code { userInfo[codeKey] = code }
+        if isContentDownload { userInfo[contentDownloadKey] = true }
         return NSError(domain: errorDomain, code: statusCode, userInfo: userInfo)
+    }
+
+    static func isContentDownloadError(_ error: NSError) -> Bool {
+        error.userInfo[contentDownloadKey] as? Bool == true
     }
 
     static func isConnectionUnavailable(_ error: Error) -> Bool {
@@ -66,7 +73,8 @@ nonisolated enum OneDriveErrorClassifier {
             guard ns.domain == errorDomain else { continue }
             switch ns.code {
             case 401:
-                return OneDriveAuthenticationError.reauthenticationRequired.localizedDescription
+                return isContentDownloadError(ns) ? ns.localizedDescription
+                    : OneDriveAuthenticationError.reauthenticationRequired.localizedDescription
             case 400 where isDriveNotReady(ns):
                 return String(localized: "onedrive.error.driveNotReady")
             case 403:
@@ -102,18 +110,16 @@ nonisolated enum OneDriveErrorClassifier {
         return formatter.date(from: raw)
     }
 
-    static func sanitizedTransportError(_ error: Error) -> Error {
+    static func sanitizedTransportError(_ error: Error, isContentDownload: Bool = false) -> Error {
         if error is CancellationError { return error }
         let ns = error as NSError
         guard ns.domain == NSURLErrorDomain else {
             return RemoteStorageClientError.unavailable
         }
         let description = URLError(URLError.Code(rawValue: ns.code)).localizedDescription
-        return NSError(
-            domain: NSURLErrorDomain,
-            code: ns.code,
-            userInfo: [NSLocalizedDescriptionKey: description]
-        )
+        var userInfo: [String: Any] = [NSLocalizedDescriptionKey: description]
+        if isContentDownload { userInfo[contentDownloadKey] = true }
+        return NSError(domain: NSURLErrorDomain, code: ns.code, userInfo: userInfo)
     }
 
     private static func errorChain(_ error: Error, maxDepth: Int = 32) -> [Error] {

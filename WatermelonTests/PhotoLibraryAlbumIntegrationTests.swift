@@ -44,15 +44,15 @@ final class PhotoLibraryAlbumIntegrationTests: XCTestCase {
         return (ids, albums)
     }
 
-    func testCommittedIndexReconciliationUsesPhotosBeforeChangeDelivery() async throws {
+    func testCommittedIndexReconciliationInsertsPhotosBeforeChangeDelivery() async throws {
         let (directory, service, repository) = try setup()
         defer { try? FileManager.default.removeItem(at: directory) }
         let file = try makeBurstFrame(index: 0, burstID: nil, directory: directory)
-        let (ids, _) = try await create(files: [file], dates: [Date()], albumCount: 0)
-        let id = try XCTUnwrap(ids.first)
         let worker = HomeDataProcessingWorker(photoLibraryService: service,
             contentHashIndexRepository: repository, remoteMonthSnapshot: { _ in nil })
         _ = await worker.reloadLocalIndex(scope: .device(.all))
+        let (ids, _) = try await create(files: [file], dates: [Date()], albumCount: 0)
+        let id = try XCTUnwrap(ids.first)
         let fingerprint = Data(repeating: 0x55, count: 32)
         try repository.upsertAssetFingerprint(assetLocalIdentifier: id, assetFingerprint: fingerprint,
             resourceCount: 1, totalFileSizeBytes: 100, modificationDateMs: nil)
@@ -62,7 +62,7 @@ final class PhotoLibraryAlbumIntegrationTests: XCTestCase {
         guard case .incremental(_, let membershipChangedMonths) = indexed else {
             return XCTFail("A retained delta must stay incremental")
         }
-        XCTAssertTrue(membershipChangedMonths.isEmpty)
+        XCTAssertFalse(membershipChangedMonths.isEmpty)
         let seed = await worker.browserLocalSeed(expectedScope: .device(.all))
         XCTAssertEqual(seed?.localIDByFingerprint[fingerprint], id)
 

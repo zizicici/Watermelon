@@ -49,6 +49,7 @@ class AppDelegate: UIResponder, UIApplicationDelegate {
         // thread's run loop, which never spins on a pool thread.
         MediaThumbnailCache.configureIfNeeded()
         Task.detached(priority: .utility) {
+            PeerTransferDiskStore.cleanupStaleSessions()
             ExecutionLogFileStore.prepareForBackgroundUse()
             ExecutionLogFileStore.purgeExpired()
             // Sessions that never open the media browser still need the disk cap enforced; also trims

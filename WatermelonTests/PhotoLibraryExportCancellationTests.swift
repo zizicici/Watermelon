@@ -36,8 +36,48 @@ final class PhotoLibraryExportCancellationTests: XCTestCase {
     }
 
     func testCancellationBeforeWritePreventsWriteAndNeedsNoDeferredCleanup() async {
+        for waitForWrite in [false, true] {
+            await assertCancellationBeforeWrite(waitForWrite: waitForWrite)
+        }
+    }
+
+    func testCancellationWaitsForStartedWriteAndCleansUpBeforeResuming() async {
+        for result: Result<Void, Error> in [.success(()), .failure(CocoaError(.fileWriteUnknown))] {
+            let cleanup = CleanupProbe()
+            let state = PhotoLibraryService.ExportRequestState(waitForWriteCompletionOnCancellation: true) {
+                cleanup.markCalled()
+            }
+            let writeStarted = expectation(description: "write started")
+            let earlyCompletion = expectation(description: "caller remains suspended")
+            earlyCompletion.isInverted = true
+            let waiter = Task {
+                await XCTAssertThrowsCancellation {
+                    try await withCheckedThrowingContinuation { continuation in
+                        XCTAssertTrue(state.bind(continuation: continuation))
+                        XCTAssertTrue(state.beginWrite())
+                        writeStarted.fulfill()
+                    }
+                }
+                XCTAssertTrue(cleanup.wasCalled)
+                earlyCompletion.fulfill()
+            }
+            await fulfillment(of: [writeStarted], timeout: 1)
+            state.requestCancellation()
+            state.requestCancellation()
+            await fulfillment(of: [earlyCompletion], timeout: 0.05)
+            XCTAssertFalse(cleanup.wasCalled)
+            XCTAssertFalse(state.callerCanRemoveTemporaryFile)
+            state.complete(result)
+            await waiter.value
+            state.complete(result)
+            XCTAssertTrue(state.callerCanRemoveTemporaryFile)
+            XCTAssertEqual(cleanup.callCount, 1)
+        }
+    }
+
+    private func assertCancellationBeforeWrite(waitForWrite: Bool) async {
         let cleanup = CleanupProbe()
-        let state = PhotoLibraryService.ExportRequestState {
+        let state = PhotoLibraryService.ExportRequestState(waitForWriteCompletionOnCancellation: waitForWrite) {
             cleanup.markCalled()
         }
         state.requestCancellation()
@@ -59,12 +99,13 @@ final class PhotoLibraryExportCancellationTests: XCTestCase {
 
 private final class CleanupProbe: @unchecked Sendable {
     private let lock = NSLock()
-    private var called = false
+    private var count = 0
 
-    var wasCalled: Bool { lock.withLock { called } }
+    var wasCalled: Bool { lock.withLock { count > 0 } }
+    var callCount: Int { lock.withLock { count } }
 
     func markCalled() {
-        lock.withLock { called = true }
+        lock.withLock { count += 1 }
     }
 }
 

@@ -54,6 +54,7 @@ final class MediaBrowserActionRunner {
         // Inherited so an on-demand upload behaves exactly like a normal backup.
         let iCloudPhotoBackupMode: () -> ICloudPhotoBackupMode
         let monthGroupingTimeZone: () -> MonthGroupingTimeZonePreference
+        var remoteLibraryOperations: () -> RemoteLibraryOperations? = { nil }
     }
 
     private let env: Environment
@@ -73,9 +74,20 @@ final class MediaBrowserActionRunner {
     // a "not connected" error. Availability (viewer bar + batch bar) hides those actions when disconnected so
     // the UI never advertises a remote operation with no destination — the local browser stays usable offline.
     var isRemoteReachable: Bool {
+        if let operations = env.remoteLibraryOperations() { return operations.isCurrent() }
         let session = env.appSession.snapshot
         return session.activeProfile != nil && session.activePassword != nil
     }
+
+    func containsRemoteItem(_ item: MediaBrowserItem) -> Bool {
+        env.remoteLibraryOperations()?.contains(item) ?? false
+    }
+
+    func canDeletePeerItem(_ item: MediaBrowserItem) -> Bool? {
+        env.remoteLibraryOperations()?.canDelete(item)
+    }
+
+    var usesRemoteLibraryOperations: Bool { env.remoteLibraryOperations() != nil }
 
     init(env: Environment) {
         self.env = env
@@ -207,6 +219,10 @@ final class MediaBrowserActionRunner {
     // MARK: - Download (save a remote-only item into the Photos library)
 
     private func download(_ item: MediaBrowserItem, from presenter: UIViewController, onChanged: @escaping @MainActor (Bool) -> Void) async {
+        if let operations = env.remoteLibraryOperations() {
+            await runLibraryTransfer(.download, items: [item], operations: operations, from: presenter, onChanged: onChanged)
+            return
+        }
         let status = await env.photoLibraryService.requestAuthorization()
         guard status == .authorized || status == .limited else {
             presentError(String(localized: "mediaBrowser.action.noPhotoAccess"), on: presenter); return
@@ -444,7 +460,7 @@ final class MediaBrowserActionRunner {
                 }
             }
             let assets = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: PhotoLibraryService.makeAssetFetchOptions())
-            guard assets.count > 0 else {
+            guard let asset = assets.firstObject else {
                 // A fetch miss under limited access is ambiguous — the asset may merely be excluded from the
                 // selection, not gone. Purging + reporting success would flip a still-existing photo to
                 // remote-only and invite a duplicate re-import.
@@ -456,6 +472,10 @@ final class MediaBrowserActionRunner {
                 // to remote-only (re-offering Download) instead of forever reporting `.both`.
                 try? self.env.hashIndexRepository.deleteIndexEntries(assetIDs: [localID])
                 onChanged(true)
+                return
+            }
+            guard Self.matchesPeerLocalDeletion(item, asset: asset) else {
+                self.presentError(PeerLibraryError.notFound.localizedDescription, on: presenter)
                 return
             }
             // `.both` justified Delete-from-Device by "the backup holds these bytes" — re-prove that at the
@@ -505,6 +525,10 @@ final class MediaBrowserActionRunner {
     // MARK: - Upload (back up an on-device-only item to the connected remote)
 
     private func upload(_ item: MediaBrowserItem, from presenter: UIViewController, onChanged: @escaping @MainActor (Bool) -> Void) async {
+        if let operations = env.remoteLibraryOperations() {
+            await runLibraryTransfer(.upload, items: [item], operations: operations, from: presenter, onChanged: onChanged)
+            return
+        }
         guard let localID = item.localIdentifier else { return }
         let remoteSession = env.appSession.snapshot
         guard let profile = remoteSession.activeProfile,
@@ -615,6 +639,12 @@ final class MediaBrowserActionRunner {
     // MARK: - Delete from backup (irreversible; requires confirmation)
 
     private func deleteRemote(_ item: MediaBrowserItem, from presenter: UIViewController, onChanged: @escaping @MainActor (Bool) -> Void) async {
+        if env.remoteLibraryOperations() != nil {
+            await performDeletion(target: .remote, items: [item], from: presenter) { hadFailures in
+                onChanged(!hadFailures)
+            }
+            return
+        }
         guard item.isRemoteDeletable, let fingerprint = item.fingerprint else {
             presentError(String(localized: "mediaBrowser.action.error"), on: presenter); return
         }
@@ -624,13 +654,7 @@ final class MediaBrowserActionRunner {
             presentError(String(localized: "mediaBrowser.action.notConnected"), on: presenter); return
         }
         let sessionGeneration = remoteSession.generation
-        let confirmed = await confirmDestructive(
-            title: String(localized: "mediaBrowser.action.deleteRemote.confirmTitle"),
-            message: String(localized: "mediaBrowser.action.deleteRemote.confirmMessage"),
-            confirmTitle: String(localized: "mediaBrowser.action.deleteRemote"),
-            on: presenter
-        )
-        guard confirmed else { return }
+        guard await confirmSingleRemoteDelete(on: presenter) else { return }
         // A profile switch may have completed while the confirmation was up (connect doesn't hold the execution
         // lease), repointing the presence index at another node. Don't delete against an ambiguous session or
         // falsely reconcile the item as gone; the user can retry once reconnected to its profile.
@@ -734,6 +758,7 @@ final class MediaBrowserActionRunner {
     }
 
     private func performDeletion(target: MediaBrowserDeleteTarget, items: [MediaBrowserItem], from presenter: UIViewController, onChanged: @escaping @MainActor (Bool) -> Void) async {
+        let libraryOperations = env.remoteLibraryOperations()
         let targetItems = target.items(in: items)
         let deviceItems = target == .remote ? [] : targetItems.filter(\.isDeviceDeletable)
         let remoteItems = target == .local ? [] : targetItems.filter(\.isRemoteDeletable)
@@ -747,12 +772,33 @@ final class MediaBrowserActionRunner {
         let password = remoteSession.activePassword
         let sessionGeneration = remoteSession.generation
 
+        let peerDeletion: RemoteLibraryOperations.Deletion?
+        if let libraryOperations, !remoteItems.isEmpty {
+            do { peerDeletion = try await libraryOperations.prepareDeletion(remoteItems) }
+            catch {
+                presentError(error.localizedDescription, on: presenter)
+                return
+            }
+        } else { peerDeletion = nil }
+
         if !remoteItems.isEmpty {
-            let confirmed = await confirmBatchDelete(deviceCount: deviceItems.count, remoteCount: remoteItems.count, on: presenter)
+            let confirmed: Bool
+            if target == .remote, peerDeletion?.count == 1 {
+                confirmed = await confirmSingleRemoteDelete(on: presenter, isPeer: true)
+            } else if target == .all, targetItems.count == 1, peerDeletion?.count == 1 {
+                confirmed = await confirmDestructive(title: target.title, message: nil, confirmTitle: target.title, on: presenter)
+            } else {
+                confirmed = await confirmBatchDelete(deviceCount: deviceItems.count,
+                    remoteCount: peerDeletion?.count ?? remoteItems.count, on: presenter)
+            }
             guard confirmed else { return }
         }
 
         await withExecutionLease(on: presenter) {
+            if peerDeletion != nil, libraryOperations?.isCurrent() != true {
+                self.presentError(PeerLibraryError.disconnected.localizedDescription, on: presenter)
+                return
+            }
             let hud = HUD.show(String(localized: "mediaBrowser.action.deletingRemote"), on: presenter)
             defer { hud.dismiss() }
             let retainedFingerprints = target == .all ? [] : Self.retainedDeviceDeleteFingerprints(deviceItems)
@@ -779,8 +825,24 @@ final class MediaBrowserActionRunner {
             if !deviceItems.isEmpty {
                 let localIDs = deviceItems.compactMap(\.localIdentifier)
                 let assets = PHAsset.fetchAssets(withLocalIdentifiers: localIDs, options: PhotoLibraryService.makeAssetFetchOptions())
+                var peerItemsByLocalID: [String: [MediaBrowserItem]] = [:]
+                for item in deviceItems {
+                    if case .remoteLibrary = item.id, let id = item.localIdentifier {
+                        peerItemsByLocalID[id, default: []].append(item)
+                    }
+                }
                 var fetched = Set<String>()
-                assets.enumerateObjects { asset, _, _ in fetched.insert(asset.localIdentifier) }
+                var mismatchedPeerItem = false
+                assets.enumerateObjects { asset, _, _ in
+                    fetched.insert(asset.localIdentifier)
+                    if peerItemsByLocalID[asset.localIdentifier]?.contains(where: { !Self.matchesPeerLocalDeletion($0, asset: asset) }) == true {
+                        mismatchedPeerItem = true
+                    }
+                }
+                guard !mismatchedPeerItem else {
+                    self.presentError(PeerLibraryError.notFound.localizedDescription, on: presenter)
+                    return
+                }
                 if assets.count > 0 {
                     // Same act gate as the single-item deleteLocal: a RETAINED `.both` device delete is justified
                     // by "the backup holds these bytes" — re-prove each claim at the act, since the batch defers
@@ -840,7 +902,24 @@ final class MediaBrowserActionRunner {
             }
 
             if !remoteItems.isEmpty {
-                if let profile, let password {
+                if let peerDeletion {
+                    do {
+                        let eligible = remoteItems.filter { item in
+                            item.localIdentifier.map { !unresolvedDeviceIDs.contains($0) } ?? true
+                        }
+                        if !eligible.isEmpty {
+                            try await peerDeletion.perform(eligible) { waiting in
+                                hud.update(waiting ? String(localized: "mediaBrowser.action.waitingForPeerDeleteConfirmation")
+                                    : String(localized: "mediaBrowser.action.deletingRemote"))
+                            }
+                        }
+                    } catch is CancellationError {
+                        hadFailures = true
+                    } catch {
+                        hadFailures = true
+                        self.presentError(error.localizedDescription, on: presenter)
+                    }
+                } else if let profile, let password {
                     guard let plan = await self.remoteDeletionPlan(for: remoteItems, expectedProfileKey: RemoteIndexSyncService.remoteProfileKey(profile)) else {
                         self.presentError(String(localized: "mediaBrowser.action.notConnected"), on: presenter)
                         onChanged(true)
@@ -910,6 +989,12 @@ final class MediaBrowserActionRunner {
         }
     }
 
+    private static func matchesPeerLocalDeletion(_ item: MediaBrowserItem, asset: PHAsset) -> Bool {
+        guard case .remoteLibrary = item.id, case .remote(let reference, _) = item.backing else { return true }
+        guard let date = reference.libraryAssetCreationDateMs else { return false }
+        return LibraryCreationDate.optionalMilliseconds(asset.creationDate) == date
+    }
+
     // Local deletion must revalidate backup claims in every browser mode.
     nonisolated static func retainedDeviceDeleteClaims(_ items: [MediaBrowserItem], fetchedIDs: Set<String>) -> [String: Data] {
         var claims: [String: Data] = [:]
@@ -932,6 +1017,10 @@ final class MediaBrowserActionRunner {
     }
 
     private func batchUpload(_ items: [MediaBrowserItem], from presenter: UIViewController, onChanged: @escaping @MainActor () -> Void) async {
+        if let operations = env.remoteLibraryOperations() {
+            await runLibraryTransfer(.upload, items: items, operations: operations, from: presenter) { _ in onChanged() }
+            return
+        }
         let localIDs = items.compactMap(\.localIdentifier)
         guard !localIDs.isEmpty else { return }
         let remoteSession = env.appSession.snapshot
@@ -985,6 +1074,44 @@ final class MediaBrowserActionRunner {
         }
     }
 
+    private func runLibraryTransfer(_ kind: MediaBrowserActionKind, items: [MediaBrowserItem],
+                                    operations: RemoteLibraryOperations, from presenter: UIViewController,
+                                    onChanged: @escaping @MainActor (_ dismissViewer: Bool) -> Void) async {
+        let mode = env.iCloudPhotoBackupMode()
+        if kind == .download {
+            let status = await env.photoLibraryService.requestAuthorization()
+            guard status == .authorized || status == .limited else {
+                presentError(String(localized: "mediaBrowser.action.noPhotoAccess"), on: presenter)
+                return
+            }
+        }
+        await withExecutionLease(on: presenter) {
+            guard operations.isCurrent() else {
+                self.presentError(String(localized: "mediaBrowser.action.notConnected"), on: presenter)
+                return
+            }
+            if kind == .download, !(await self.prepareDownloadIndex(on: presenter)) { return }
+            let hud = HUD.show(String(localized: kind == .upload ? "mediaBrowser.action.uploading" : "mediaBrowser.action.saving"), on: presenter)
+            defer { hud.dismiss() }
+            do {
+                guard operations.isCurrent() else { throw PeerLibraryError.disconnected }
+                if kind == .upload {
+                    let ids = Array(Set(items.compactMap(\.localIdentifier))).sorted()
+                    guard !ids.isEmpty else { return }
+                    try await operations.upload(ids, mode.allowsNetworkAccess)
+                } else {
+                    if !items.isEmpty { try await operations.download(items) }
+                }
+                _ = await self.env.presenceIndex.refresh(notifyOnCommit: false)
+                onChanged(kind == .upload)
+            } catch {
+                _ = await self.env.presenceIndex.refresh(notifyOnCommit: false)
+                onChanged(false)
+                self.presentError(error.localizedDescription, on: presenter)
+            }
+        }
+    }
+
     // Count of the uploaded local IDs now completely represented on the remote. Rebuilds presence once, then queries
     // it. Same current-bytes and bail contracts as the single-item isBackedUp.
     private func backedUpCount(_ localIDs: [String]) async -> Int? {
@@ -1000,6 +1127,10 @@ final class MediaBrowserActionRunner {
     }
 
     private func batchDownload(_ items: [MediaBrowserItem], from presenter: UIViewController, onChanged: @escaping @MainActor () -> Void) async {
+        if let operations = env.remoteLibraryOperations() {
+            await runLibraryTransfer(.download, items: items, operations: operations, from: presenter) { _ in onChanged() }
+            return
+        }
         let status = await env.photoLibraryService.requestAuthorization()
         guard status == .authorized || status == .limited else {
             presentError(String(localized: "mediaBrowser.action.noPhotoAccess"), on: presenter); return
@@ -1113,6 +1244,15 @@ final class MediaBrowserActionRunner {
         }
     }
 
+    private func confirmSingleRemoteDelete(on presenter: UIViewController, isPeer: Bool = false) async -> Bool {
+        await confirmDestructive(
+            title: String(localized: "mediaBrowser.action.deleteRemote.confirmTitle"),
+            message: isPeer ? nil : String(localized: "mediaBrowser.action.deleteRemote.confirmMessage"),
+            confirmTitle: String(localized: "mediaBrowser.action.deleteRemote"),
+            on: presenter
+        )
+    }
+
     private func confirmBatchDelete(deviceCount: Int, remoteCount: Int, on presenter: UIViewController) async -> Bool {
         var lines: [String] = []
         if remoteCount > 0 { lines.append(String.localizedStringWithFormat(String(localized: "mediaBrowser.batch.delete.remoteLine"), remoteCount)) }
@@ -1148,7 +1288,7 @@ final class MediaBrowserActionRunner {
         String.localizedStringWithFormat(String(localized: "mediaBrowser.batch.deleting"), done, total)
     }
 
-    private func confirmDestructive(title: String, message: String, confirmTitle: String, confirmStyle: UIAlertAction.Style = .destructive, on presenter: UIViewController) async -> Bool {
+    private func confirmDestructive(title: String, message: String?, confirmTitle: String, confirmStyle: UIAlertAction.Style = .destructive, on presenter: UIViewController) async -> Bool {
         await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
             // Resume exactly once. If the alert is torn down without a button tap (the presenter/browser was
             // dismissed while it was up), the token captured by its actions deinits and resolves to `false` —

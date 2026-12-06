@@ -37,29 +37,25 @@ final class ICloudUploadPassTests: XCTestCase {
             localAssetIDs: { _ in ["asset-a"] }
         )
 
-        _ = session.handleUploadProgress(
+        session.handleUploadProgress(
             BackupSessionAsyncBridge.UploadProgress(
                 newlyStartedMonths: [month],
                 newlyCompletedMonths: [],
                 newlyLocalUploadDoneMonths: [month],
                 newlyICloudUploadStartedMonths: [],
                 processedCountByMonth: [:]
-            ),
-            now: 0,
-            syncThrottleInterval: 0
+            )
         )
         XCTAssertEqual(session.monthPlans[month]?.phase, .localUploadDone)
 
-        _ = session.handleUploadProgress(
+        session.handleUploadProgress(
             BackupSessionAsyncBridge.UploadProgress(
                 newlyStartedMonths: [],
                 newlyCompletedMonths: [],
                 newlyLocalUploadDoneMonths: [],
                 newlyICloudUploadStartedMonths: [month],
                 processedCountByMonth: [:]
-            ),
-            now: 0,
-            syncThrottleInterval: 0
+            )
         )
 
         XCTAssertEqual(session.monthPlans[month]?.phase, .uploading)
@@ -108,16 +104,14 @@ final class ICloudUploadPassTests: XCTestCase {
             complement: [],
             localAssetIDs: { _ in ["asset-a"] }
         )
-        _ = session.handleUploadProgress(
+        session.handleUploadProgress(
             BackupSessionAsyncBridge.UploadProgress(
                 newlyStartedMonths: [month],
                 newlyCompletedMonths: [],
                 newlyLocalUploadDoneMonths: [month],
                 newlyICloudUploadStartedMonths: [],
                 processedCountByMonth: [:]
-            ),
-            now: 0,
-            syncThrottleInterval: 0
+            )
         )
 
         _ = session.pause()
@@ -138,16 +132,14 @@ final class ICloudUploadPassTests: XCTestCase {
         )
         _ = session.consumePendingUploadScope()
 
-        _ = session.handleUploadProgress(
+        session.handleUploadProgress(
             BackupSessionAsyncBridge.UploadProgress(
                 newlyStartedMonths: [month],
                 newlyCompletedMonths: [],
                 newlyLocalUploadDoneMonths: [month],
                 newlyICloudUploadStartedMonths: [],
                 processedCountByMonth: [:]
-            ),
-            now: 0,
-            syncThrottleInterval: 0
+            )
         )
         XCTAssertEqual(session.monthPlans[month]?.phase, .localUploadDone)
         XCTAssertEqual(session.assetIDsAwaitingInlineComplementResume(), ["asset-a", "asset-b"])
@@ -163,16 +155,14 @@ final class ICloudUploadPassTests: XCTestCase {
             localAssetIDs: { _ in ["asset-a"] }
         )
         _ = session.consumePendingUploadScope()
-        _ = session.handleUploadProgress(
+        session.handleUploadProgress(
             BackupSessionAsyncBridge.UploadProgress(
                 newlyStartedMonths: [month],
                 newlyCompletedMonths: [],
                 newlyLocalUploadDoneMonths: [month],
                 newlyICloudUploadStartedMonths: [],
                 processedCountByMonth: [:]
-            ),
-            now: 0,
-            syncThrottleInterval: 0
+            )
         )
 
         let outcome = session.handleUploadResult(.completed(failedCountByMonth: [month: 1]))

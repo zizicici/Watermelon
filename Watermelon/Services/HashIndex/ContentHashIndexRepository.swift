@@ -12,6 +12,7 @@ struct LocalAssetHashCache: Sendable {
     let totalFileSizeBytes: Int64
     let updatedAt: Date
     var hashesByRoleSlot: [AssetResourceRoleSlot: Data]
+    var sizesByRoleSlot: [AssetResourceRoleSlot: Int64] = [:]
 }
 
 struct IndexedAssetRow: Sendable {
@@ -24,6 +25,12 @@ struct IndexedAssetRow: Sendable {
 struct LocalAssetFingerprintRecord: Sendable, Equatable {
     let fingerprint: Data
     let updatedAt: Date
+}
+
+struct LocalAssetFingerprintCandidate: Sendable {
+    let identifier: String
+    let record: LocalAssetFingerprintRecord
+    fileprivate let databaseUpdatedAt: DatabaseValue
 }
 
 struct AssetSizeSnapshot: Sendable {
@@ -93,7 +100,8 @@ final class ContentHashIndexRepository: @unchecked Sendable {
         assetFingerprint: Data,
         resources: [LocalAssetResourceHashRecord],
         totalFileSizeBytes: Int64,
-        modificationDateMs: Int64?
+        modificationDateMs: Int64?,
+        verifiedAt: Date? = nil
     ) throws {
         try databaseManager.write { db in
             try Self.writeLocalAssetRow(
@@ -102,7 +110,8 @@ final class ContentHashIndexRepository: @unchecked Sendable {
                 assetFingerprint: assetFingerprint,
                 resourceCount: resources.count,
                 totalFileSizeBytes: totalFileSizeBytes,
-                modificationDateMs: modificationDateMs
+                modificationDateMs: modificationDateMs,
+                verifiedAt: verifiedAt
             )
 
             try db.execute(
@@ -161,7 +170,8 @@ final class ContentHashIndexRepository: @unchecked Sendable {
         assetFingerprint: Data,
         resourceCount: Int,
         totalFileSizeBytes: Int64,
-        modificationDateMs: Int64?
+        modificationDateMs: Int64?,
+        verifiedAt: Date? = nil
     ) throws {
         try db.execute(
             sql: """
@@ -186,7 +196,7 @@ final class ContentHashIndexRepository: @unchecked Sendable {
                 resourceCount,
                 totalFileSizeBytes,
                 modificationDateMs,
-                Date()
+                verifiedAt ?? Date()
             ]
         )
     }
@@ -306,6 +316,48 @@ final class ContentHashIndexRepository: @unchecked Sendable {
         }
     }
 
+    func fetchFingerprintCandidates(_ fingerprints: Set<Data>, after cursor: LocalAssetFingerprintCandidate?,
+                                    limit: Int) throws -> [LocalAssetFingerprintCandidate] {
+        guard !fingerprints.isEmpty, limit > 0 else { return [] }
+        return try databaseManager.read { db in
+            var result: [LocalAssetFingerprintCandidate] = []
+            func appendRows(where predicate: String, arguments: [DatabaseValue]) throws {
+                guard result.count < limit else { return }
+                let rows = try Row.fetchCursor(
+                    db,
+                    sql: """
+                    SELECT assetLocalIdentifier, assetFingerprint, updatedAt
+                    FROM local_assets
+                    WHERE \(predicate)
+                    ORDER BY assetFingerprint, updatedAt DESC, assetLocalIdentifier
+                    LIMIT ?
+                    """,
+                    arguments: StatementArguments(arguments + [(limit - result.count).databaseValue])
+                )
+                while let row = try rows.next() {
+                    result.append(.init(identifier: row["assetLocalIdentifier"],
+                        record: .init(fingerprint: row["assetFingerprint"], updatedAt: row["updatedAt"]),
+                        databaseUpdatedAt: row["updatedAt"]))
+                }
+            }
+            var remaining = fingerprints
+            if let cursor {
+                let fingerprint = cursor.record.fingerprint
+                try appendRows(where: "assetFingerprint = ? AND updatedAt = ? AND assetLocalIdentifier > ?",
+                    arguments: [fingerprint.databaseValue, cursor.databaseUpdatedAt, cursor.identifier.databaseValue])
+                try appendRows(where: "assetFingerprint = ? AND updatedAt < ?",
+                    arguments: [fingerprint.databaseValue, cursor.databaseUpdatedAt])
+                if result.count == limit { return result }
+                remaining = fingerprints.filter { fingerprint.lexicographicallyPrecedes($0) }
+            }
+            if !remaining.isEmpty {
+                let placeholders = Array(repeating: "?", count: remaining.count).joined(separator: ", ")
+                try appendRows(where: "assetFingerprint IN (\(placeholders))", arguments: remaining.map(\.databaseValue))
+            }
+            return result
+        }
+    }
+
     func fetchValidIndexedRows(assetIDs: Set<String>) throws -> [String: IndexedAssetRow] {
         guard !assetIDs.isEmpty else { return [:] }
 
@@ -336,7 +388,7 @@ final class ContentHashIndexRepository: @unchecked Sendable {
         }
     }
 
-    func fetchAssetHashCaches(assetIDs: Set<String>) throws -> [String: LocalAssetHashCache] {
+    func fetchAssetHashCaches(assetIDs: Set<String>, includeResourceSizes: Bool = false) throws -> [String: LocalAssetHashCache] {
         guard !assetIDs.isEmpty else { return [:] }
 
         return try databaseManager.read { db in
@@ -367,7 +419,7 @@ final class ContentHashIndexRepository: @unchecked Sendable {
                 let resourceRows = try Row.fetchAll(
                     db,
                     sql: """
-                    SELECT assetLocalIdentifier, role, slot, contentHash
+                    SELECT assetLocalIdentifier, role, slot, contentHash\(includeResourceSizes ? ", fileSize" : "")
                     FROM local_asset_resources
                     WHERE assetLocalIdentifier IN (\(placeholders))
                     """,
@@ -381,6 +433,7 @@ final class ContentHashIndexRepository: @unchecked Sendable {
                     let slot = Int(row["slot"] as Int64)
                     let key = AssetResourceRoleSlot(role: role, slot: slot)
                     cache.hashesByRoleSlot[key] = row["contentHash"]
+                    if includeResourceSizes { cache.sizesByRoleSlot[key] = row["fileSize"] }
                     result[assetID] = cache
                 }
             }
@@ -388,26 +441,30 @@ final class ContentHashIndexRepository: @unchecked Sendable {
         }
     }
 
-    func fetchAssetSizes() throws -> [String: AssetSizeSnapshot] {
-        try databaseManager.read { db in
+    func fetchAssetSizes(assetIDs: Set<String>? = nil) throws -> [String: AssetSizeSnapshot] {
+        if let assetIDs, assetIDs.isEmpty { return [:] }
+        return try databaseManager.read { db in
             var result: [String: AssetSizeSnapshot] = [:]
-            let rows = try Row.fetchAll(
-                db,
-                sql: """
+            func appendRows(filter: String = "", arguments: StatementArguments = StatementArguments()) throws {
+                let rows = try Row.fetchAll(db, sql: """
                 SELECT assetLocalIdentifier, totalFileSizeBytes, modificationDateMs
                 FROM local_assets
                 WHERE totalFileSizeBytes > 0 AND modificationDateMs IS NOT NULL
-                """
-            )
-            result.reserveCapacity(rows.count)
-            for row in rows {
-                let id: String = row["assetLocalIdentifier"]
-                let size: Int64 = row["totalFileSizeBytes"]
-                let mtime: Int64 = row["modificationDateMs"]
-                result[id] = AssetSizeSnapshot(
-                    totalFileSizeBytes: size,
-                    modificationDateMs: mtime
-                )
+                \(filter)
+                """, arguments: arguments)
+                result.reserveCapacity(result.count + rows.count)
+                for row in rows {
+                    let id: String = row["assetLocalIdentifier"]
+                    result[id] = AssetSizeSnapshot(totalFileSizeBytes: row["totalFileSizeBytes"],
+                        modificationDateMs: row["modificationDateMs"])
+                }
+            }
+            if let assetIDs {
+                try Self.forEachIDChunk(assetIDs) { chunk, placeholders in
+                    try appendRows(filter: "AND assetLocalIdentifier IN (\(placeholders))", arguments: StatementArguments(chunk))
+                }
+            } else {
+                try appendRows()
             }
             return result
         }
@@ -516,7 +573,8 @@ final class ContentHashIndexRepository: @unchecked Sendable {
     func writeHashIndex(
         assetLocalIdentifier: String,
         instances: [RemoteAssetResourceInstance],
-        modificationDateMs: Int64? = nil
+        modificationDateMs: Int64? = nil,
+        verifiedAt: Date? = nil
     ) throws {
         let records = instances.map { instance in
             LocalAssetResourceHashRecord(
@@ -534,7 +592,8 @@ final class ContentHashIndexRepository: @unchecked Sendable {
             assetFingerprint: AssetContentFingerprint.fingerprint(resources: instances.map(\.contentIdentityResource)),
             resources: records,
             totalFileSizeBytes: totalSize,
-            modificationDateMs: modificationDateMs
+            modificationDateMs: modificationDateMs,
+            verifiedAt: verifiedAt
         )
     }
 

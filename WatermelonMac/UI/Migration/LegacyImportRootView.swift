@@ -37,19 +37,22 @@ struct LegacyImportRootView: View {
 
             Divider()
 
-            sourceSection
-                .padding(.horizontal)
-
-            Divider()
-
-            content
+            if profile.supportsRepositoryStorage {
+                sourceSection.padding(.horizontal)
+                Divider()
+                content
+            } else {
+                ContentUnavailableView(
+                    RemoteStorageClientError.unsupportedStorageType(profile.resolvedStorageType.sectionHeaderText).localizedDescription,
+                    systemImage: "iphone")
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .sheet(isPresented: $pickerVisible) {
             if let client = viewModel.client {
                 LegacyFolderPickerView(
                     client: client,
-                    initialPath: viewModel.legacyFolderPath ?? defaultBrowseStart()
+                    initialPath: viewModel.legacyFolderPath ?? "/"
                 ) { path in
                     viewModel.setLegacyPath(path)
                 }
@@ -168,16 +171,13 @@ struct LegacyImportRootView: View {
         }
     }
 
-    private func defaultBrowseStart() -> String {
-        switch profile.resolvedStorageType {
-        case .smb, .webdav, .externalVolume, .s3, .sftp, .onedrive, .dropbox, .googleDrive:
-            return "/"
-        }
-    }
-
     // MARK: - Connect-then-execute
 
     private func handle(_ action: PendingAction) {
+        guard profile.supportsRepositoryStorage else {
+            connectError = RemoteStorageClientError.unsupportedStorageType(profile.resolvedStorageType.sectionHeaderText).localizedDescription
+            return
+        }
         connectError = nil
         if viewModel.client != nil {
             execute(action: action)

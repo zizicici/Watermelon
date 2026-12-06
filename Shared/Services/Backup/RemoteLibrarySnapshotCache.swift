@@ -19,6 +19,7 @@ final class RemoteLibrarySnapshotCache: @unchecked Sendable {
     private enum Update: Sendable {
         case month(LibraryMonthKey, PreparedMonth, remoteChanged: Bool)
         case reset
+        case uncertainMonth(LibraryMonthKey)
         case uncertain
 
         var affectsRemote: Bool {
@@ -66,9 +67,12 @@ final class RemoteLibrarySnapshotCache: @unchecked Sendable {
     private var sourceGeneration: UInt64 = 0
     private var invalidationGeneration: UInt64 = 0
     private var monthSourceGenerations: [LibraryMonthKey: UInt64] = [:]
+    private var monthsNeedingReconciliation: Set<LibraryMonthKey> = []
     private var manifestDigests: [LibraryMonthKey: RemoteMonthManifestDigest] = [:]
 
-    var requiresReconciliation: Bool { lock.withLock { needsReconciliation || refreshPending } }
+    private var isAuthoritativeLocked: Bool { !needsReconciliation && monthsNeedingReconciliation.isEmpty }
+
+    var requiresReconciliation: Bool { lock.withLock { !isAuthoritativeLocked || refreshPending } }
 
     struct Scan: Sendable {
         let profileKey: String
@@ -129,10 +133,13 @@ final class RemoteLibrarySnapshotCache: @unchecked Sendable {
             guard profileKey == scan.profileKey, contextGeneration == scan.contextGeneration else {
                 throw CancellationError()
             }
+            let wasAuthoritative = isAuthoritativeLocked
             let months = monthFilter ?? allKnownMonthsLocked().union(manifestDigests.keys).union(digests.keys)
+                .union(monthsNeedingReconciliation)
             var conflicted = invalidationGeneration > scan.sourceGeneration
             for month in months {
                 guard accepts(scan, month: month) else { conflicted = true; continue }
+                monthsNeedingReconciliation.remove(month)
                 manifestDigests[month] = digests[month]
                 if digests[month] == nil {
                     _ = replaceMonthLocked(month, prepared: .empty)
@@ -143,14 +150,13 @@ final class RemoteLibrarySnapshotCache: @unchecked Sendable {
             } else {
                 if needsReconciliation, monthFilter == nil {
                     needsReconciliation = false
-                    revision &+= 1
-                    fullSnapshotRevision = revision
                 }
                 if monthFilter == nil { refreshPending = false }
                 lastSyncedAt = Date()
                 healthDigestGeneration &+= 1
                 mutationGeneration &+= 1
             }
+            if isAuthoritativeLocked != wasAuthoritative { publishAuthorityChangeLocked() }
         }
     }
 
@@ -163,6 +169,8 @@ final class RemoteLibrarySnapshotCache: @unchecked Sendable {
                 _ = publish(.month(delta.month, prepared, remoteChanged: remoteChanged), profileKey: key)
             case .removed(let month):
                 removeConfirmedMonth(month, profileKey: key)
+            case .uncertainMonth(let month):
+                _ = publish(.uncertainMonth(month), profileKey: key)
             case .uncertain:
                 invalidateIfOwned(by: key)
             }
@@ -187,21 +195,29 @@ final class RemoteLibrarySnapshotCache: @unchecked Sendable {
             guard isOwnedLocked(by: key) else { return false }
             switch update {
             case .month(let month, let prepared, let remoteChanged):
+                let wasAuthoritative = isAuthoritativeLocked
                 sourceGeneration &+= 1
                 monthSourceGenerations[month] = sourceGeneration
+                monthsNeedingReconciliation.remove(month)
                 if remoteChanged { manifestDigests[month] = nil }
                 _ = replaceMonthLocked(month, prepared: prepared)
+                if isAuthoritativeLocked != wasAuthoritative { publishAuthorityChangeLocked() }
             case .reset:
                 resetLocked()
                 profileKey = key
+            case .uncertainMonth(let month):
+                let wasAuthoritative = isAuthoritativeLocked
+                sourceGeneration &+= 1
+                monthSourceGenerations[month] = sourceGeneration
+                monthsNeedingReconciliation.insert(month)
+                manifestDigests[month] = nil
+                if wasAuthoritative { publishAuthorityChangeLocked() }
             case .uncertain:
                 sourceGeneration &+= 1
                 invalidationGeneration = sourceGeneration
                 if !needsReconciliation {
                     needsReconciliation = true
-                    revision &+= 1
-                    fullSnapshotRevision = revision
-                    mutationGeneration &+= 1
+                    publishAuthorityChangeLocked()
                 }
             }
             return true
@@ -211,7 +227,7 @@ final class RemoteLibrarySnapshotCache: @unchecked Sendable {
     func scannedSnapshot(for scan: Scan) -> (digests: [LibraryMonthKey: RemoteMonthManifestDigest], months: [RemoteLibraryMonthDelta])? {
         let capture = lock.withLock { () -> ([LibraryMonthKey: RemoteMonthManifestDigest], [LibraryMonthKey: ResourceMap], [LibraryMonthKey: AssetMap], [LibraryMonthKey: LinkMap])? in
             guard profileKey == scan.profileKey, contextGeneration == scan.contextGeneration,
-                  sourceGeneration == scan.sourceGeneration, !needsReconciliation, !refreshPending else { return nil }
+                  sourceGeneration == scan.sourceGeneration, isAuthoritativeLocked, !refreshPending else { return nil }
             return (manifestDigests, resourcesByMonth, assetsByMonth, linksByMonth)
         }
         guard let (digests, resources, assets, links) = capture else { return nil }
@@ -235,7 +251,7 @@ final class RemoteLibrarySnapshotCache: @unchecked Sendable {
 
     func snapshotForSeed(profileKey key: String, entryLimit: Int) -> RemoteLibrarySnapshot? {
         let snapshot = lock.withLock { () -> ([LibraryMonthKey: ResourceMap], [LibraryMonthKey: AssetMap], [LibraryMonthKey: LinkMap])? in
-            guard profileKey == key, !needsReconciliation, !refreshPending else { return nil }
+            guard profileKey == key, isAuthoritativeLocked, !refreshPending else { return nil }
             let entries = resourcesByMonth.values.reduce(0) { $0 + $1.count }
                 + assetsByMonth.values.reduce(0) { $0 + $1.count }
                 + linksByMonth.values.reduce(0) { $0 + $1.count }
@@ -262,7 +278,7 @@ final class RemoteLibrarySnapshotCache: @unchecked Sendable {
         let capture = lock.withLock {
             let (isFullSnapshot, changedMonths) = changedMonthsLocked(since: baseRevision)
             return (isFullSnapshot: isFullSnapshot, changedMonths: changedMonths, revision: revision,
-                profileKey: profileKey, isAuthoritative: !needsReconciliation,
+                profileKey: profileKey, isAuthoritative: isAuthoritativeLocked,
                 resources: resourcesByMonth, assets: assetsByMonth, links: linksByMonth)
         }
         let monthDeltas = capture.changedMonths.sorted().map { month in
@@ -318,6 +334,7 @@ final class RemoteLibrarySnapshotCache: @unchecked Sendable {
         sourceGeneration &+= 1
         invalidationGeneration = sourceGeneration
         monthSourceGenerations.removeAll()
+        monthsNeedingReconciliation.removeAll()
         manifestDigests.removeAll()
         refreshPending = false
         mutationGeneration &+= 1
@@ -340,14 +357,19 @@ final class RemoteLibrarySnapshotCache: @unchecked Sendable {
         _ = publish(.uncertain, profileKey: expectedProfileKey)
     }
 
+    private func publishAuthorityChangeLocked() {
+        revision &+= 1
+        fullSnapshotRevision = revision
+        mutationGeneration &+= 1
+    }
+
     #if DEBUG
     func markSynced(_ at: Date, fullyReconciled: Bool = true) {
         withMutation {
-            if needsReconciliation, fullyReconciled {
+            if !isAuthoritativeLocked, fullyReconciled {
                 needsReconciliation = false
-                revision &+= 1
-                fullSnapshotRevision = revision
-                mutationGeneration &+= 1
+                monthsNeedingReconciliation.removeAll()
+                publishAuthorityChangeLocked()
             }
             guard lastSyncedAt != at else { return }
             lastSyncedAt = at
@@ -591,7 +613,7 @@ final class RemoteLibrarySnapshotCache: @unchecked Sendable {
     func containsAssetFingerprint(_ fingerprint: Data) -> (contains: Bool, profileKey: String?) {
         lock.withLock {
             let contains = assetsByMonth.values.contains { $0[fingerprint] != nil }
-            return (contains, needsReconciliation ? nil : profileKey)
+            return (contains, isAuthoritativeLocked ? profileKey : nil)
         }
     }
 
@@ -608,13 +630,17 @@ final class RemoteLibrarySnapshotCache: @unchecked Sendable {
         }
     }
 
-    func monthRawData(for month: LibraryMonthKey) -> RemoteLibraryMonthDelta? {
-        let snapshot = lock.withLock {
-            (resourcesByMonth[month] ?? [:], assetsByMonth[month] ?? [:], linksByMonth[month] ?? [:])
+    func monthSnapshot(for month: LibraryMonthKey) -> RemoteLibraryMonthSnapshot {
+        let capture = lock.withLock {
+            let isAuthoritative = !monthsNeedingReconciliation.contains(month)
+                && (!needsReconciliation || (monthSourceGenerations[month] ?? 0) > invalidationGeneration)
+            return (profileKey: profileKey, isAuthoritative: isAuthoritative,
+                    resources: resourcesByMonth[month] ?? [:], assets: assetsByMonth[month] ?? [:], links: linksByMonth[month] ?? [:])
         }
-        guard !snapshot.1.isEmpty else { return nil }
-        return RemoteLibraryMonthDelta(month: month, resources: Array(snapshot.0.values),
-            assets: Array(snapshot.1.values), assetResourceLinks: Array(snapshot.2.values))
+        let delta = capture.assets.isEmpty ? nil : RemoteLibraryMonthDelta(
+            month: month, resources: Array(capture.resources.values), assets: Array(capture.assets.values),
+            assetResourceLinks: Array(capture.links.values))
+        return RemoteLibraryMonthSnapshot(profileKey: capture.profileKey, isAuthoritative: capture.isAuthoritative, delta: delta)
     }
 
     #if DEBUG

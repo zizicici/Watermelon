@@ -287,8 +287,8 @@ final class BackupCoordinator: Sendable {
         remoteSnapshotCache.healthDigest()
     }
 
-    func remoteMonthRawData(for month: LibraryMonthKey) -> RemoteLibraryMonthDelta? {
-        remoteSnapshotCache.monthRawData(for: month)
+    func remoteMonthSnapshot(for month: LibraryMonthKey) -> RemoteLibraryMonthSnapshot {
+        remoteSnapshotCache.monthSnapshot(for: month)
     }
 
     func currentRemoteSnapshotState(since revision: UInt64?) -> RemoteLibrarySnapshotState {

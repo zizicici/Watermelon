@@ -93,14 +93,16 @@ final class StorageClientFactory: @unchecked Sendable {
         profile: ServerProfileRecord,
         credentialPayload: String
     ) throws -> any RemoteStorageClientProtocol {
-        if let sessionID = profile.browserLinkSessionID {
+        let storageType = profile.resolvedStorageType
+        if storageType != .iosDevice, let sessionID = profile.browserLinkSessionID {
             guard let client = browserLinkLock.withLock({ browserLinkClients[sessionID]?.client }) else {
                 throw RemoteStorageClientError.notConnected
             }
             return client
         }
-        let storageType = profile.resolvedStorageType
         switch storageType {
+        case .iosDevice:
+            throw RemoteStorageClientError.unsupportedStorageType(storageType.rawValue)
         case .smb:
             guard case .smb(let connection) = try Self.canonicalConnection(for: profile) else {
                 throw RemoteStorageClientError.invalidConfiguration

@@ -85,15 +85,18 @@ struct BackupRunConfigurationOverride: Sendable {
     let workerCountOverride: Int?
     let iCloudPhotoBackupMode: ICloudPhotoBackupMode
     let monthGroupingTimeZone: MonthGroupingTimeZonePreference
+    let reportsUploadMonthSummaries: Bool
 
     init(
         workerCountOverride: Int?,
         iCloudPhotoBackupMode: ICloudPhotoBackupMode,
-        monthGroupingTimeZone: MonthGroupingTimeZonePreference
+        monthGroupingTimeZone: MonthGroupingTimeZonePreference,
+        reportsUploadMonthSummaries: Bool = false
     ) {
         self.workerCountOverride = workerCountOverride
         self.iCloudPhotoBackupMode = iCloudPhotoBackupMode
         self.monthGroupingTimeZone = monthGroupingTimeZone
+        self.reportsUploadMonthSummaries = reportsUploadMonthSummaries
     }
 }
 

@@ -3,9 +3,11 @@ import Foundation
 final class RestoreStagingStore: Sendable {
     static let rootDirectory = FileManager.default.temporaryDirectory.appendingPathComponent("Restore", isDirectory: true)
     let directory: URL
+    private let stagingLease: LocalCacheFileAccess.Lease
 
     init(rootDirectory: URL = RestoreStagingStore.rootDirectory) throws {
         directory = rootDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        stagingLease = LocalCacheFileAccess.shared.protect(directory)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     }
 

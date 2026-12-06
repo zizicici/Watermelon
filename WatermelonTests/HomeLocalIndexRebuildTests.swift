@@ -49,7 +49,8 @@ final class HomeLocalIndexRebuildTests: XCTestCase {
         let seed = await worker.browserLocalSeed(expectedScope: .device(.all))
         XCTAssertNil(seed)
         do {
-            _ = try await worker.remoteOnlyItems(for: .init(year: 2024, month: 1), expectedScope: .device(.all))
+            _ = try await worker.remoteOnlyItems(for: .init(year: 2024, month: 1), expectedScope: .device(.all),
+                query: .init(profileKey: "fixture"))
             XCTFail("An invalid local snapshot must not mean there are no downloads")
         } catch is HomeLocalIndexReadError { }
         let deferred = await worker.refreshLocalIndex(forAssetIDs: [], expectedScope: .device(.all), allowFullReload: false)
@@ -110,7 +111,9 @@ final class HomeLocalIndexRebuildTests: XCTestCase {
         let input = Input(payload: fixture.payload(edited: false))
         let manager = HomeIncrementalDataManager(photoLibraryService: PhotoLibraryService(),
             contentHashIndexRepository: fixture.repository,
-            hooks: .init(remoteMonthSnapshot: { _ in nil }, currentScope: { .device(.all) }),
+            hooks: .init(remoteMonthSnapshot: { _ in
+                .init(profileKey: "fixture", isAuthoritative: true, delta: nil)
+            }, currentScope: { .device(.all) }),
             fetchLocalLibrary: { input.fetch($0) })
         manager.setAppActive(false)
         await manager.reloadLocalIndex()
@@ -127,12 +130,12 @@ final class HomeLocalIndexRebuildTests: XCTestCase {
 
         LocalIndexReadFailureInjection.interruptNextStatement(in: fixture.database)
         do {
-            _ = try await manager.remoteOnlyItems(for: .init(year: 2024, month: 1))
+            _ = try await manager.remoteOnlyItems(for: .init(year: 2024, month: 1), query: .init(profileKey: "fixture"))
             XCTFail("A failed retry cannot become an empty successful download plan")
         } catch is HomeLocalIndexReadError { }
         XCTAssertTrue(manager.needsLocalIndexReload)
         XCTAssertEqual(reloadRequests, 0)
-        _ = try await manager.remoteOnlyItems(for: .init(year: 2024, month: 1))
+        _ = try await manager.remoteOnlyItems(for: .init(year: 2024, month: 1), query: .init(profileKey: "fixture"))
         XCTAssertFalse(manager.needsLocalIndexReload)
     }
 

@@ -11,6 +11,7 @@ enum StorageType: String, Codable, Sendable {
     case onedrive
     case dropbox
     case googleDrive
+    case iosDevice
 }
 
 enum SMBEndpoint {
@@ -338,16 +339,23 @@ struct ServerProfileRecord: Codable, FetchableRecord, MutablePersistableRecord, 
             guard let params = googleDriveParams,
                   let connection = try? CanonicalGoogleDriveConnection(params: params) else { return nil }
             return .googleDrive(connection)
-        case .externalVolume:
+        case .externalVolume, .iosDevice:
             return nil
         }
     }
 
     var duplicateIdentity: ProfileDuplicateIdentity? {
-        canonicalConnection?.duplicateIdentity
+        if resolvedStorageType == .iosDevice, let params = iosDeviceParams {
+            return .init(storageType: .iosDevice, components: [params.method.rawValue, params.locator])
+        }
+        return canonicalConnection?.duplicateIdentity
     }
 
     var remoteDestinationIdentity: RemoteDestinationIdentity {
+        if resolvedStorageType == .iosDevice, let params = iosDeviceParams {
+            return .init(storageType: .iosDevice, components: params.peerID.map { ["identity", $0] }
+                ?? ["candidate", params.method.rawValue, params.locator])
+        }
         if resolvedStorageType == .externalVolume {
             let token = shareName.isEmpty ? "legacy-profile-\(id ?? 0)" : shareName
             return RemoteDestinationIdentity(storageType: .externalVolume, components: [token])

@@ -16,12 +16,14 @@ extension MonthManifestStore {
         stepLogger: MonthManifestStepLogger? = nil,
         assertOwnership: RepoOwnershipGates? = nil,
         liteMonthsListing: LiteMonthsListingSnapshot? = nil,
-        snapshotObserver: SnapshotObserver? = nil
+        snapshotObserver: SnapshotObserver? = nil,
+        reportsUploadMonthSummaries: Bool = false
     ) async throws -> MonthManifestStore {
         do {
             let store = try await loadWorkingMonth(client: client, basePath: basePath, year: year, month: month,
                 seed: seed, layout: layout, stepLogger: stepLogger, assertOwnership: assertOwnership,
-                liteMonthsListing: liteMonthsListing, snapshotObserver: snapshotObserver)
+                liteMonthsListing: liteMonthsListing, snapshotObserver: snapshotObserver,
+                reportsUploadMonthSummaries: reportsUploadMonthSummaries)
             store.publishSnapshot()
             return store
         } catch {
@@ -40,7 +42,8 @@ extension MonthManifestStore {
         stepLogger: MonthManifestStepLogger? = nil,
         assertOwnership: RepoOwnershipGates? = nil,
         liteMonthsListing: LiteMonthsListingSnapshot? = nil,
-        snapshotObserver: SnapshotObserver? = nil
+        snapshotObserver: SnapshotObserver? = nil,
+        reportsUploadMonthSummaries: Bool
     ) async throws -> MonthManifestStore {
         if let seed {
             return try await loadSeeded(
@@ -53,7 +56,8 @@ extension MonthManifestStore {
                 stepLogger: stepLogger,
                 assertOwnership: assertOwnership,
                 liteMonthsListing: liteMonthsListing,
-                snapshotObserver: snapshotObserver
+                snapshotObserver: snapshotObserver,
+                reportsUploadMonthSummaries: reportsUploadMonthSummaries
             )
         }
 
@@ -193,7 +197,8 @@ extension MonthManifestStore {
             liteWriteOwnership: assertOwnership,
             liteMonthsListing: liteMonthsListing,
             stepLogger: stepLogger,
-            snapshotObserver: snapshotObserver
+            snapshotObserver: snapshotObserver,
+            reportsUploadMonthSummaries: reportsUploadMonthSummaries
         )
 
         // reloadCache doubles as the integrity check: corruption surfaces
@@ -238,7 +243,8 @@ extension MonthManifestStore {
         stepLogger: MonthManifestStepLogger? = nil,
         assertOwnership: RepoOwnershipGates? = nil,
         liteMonthsListing: LiteMonthsListingSnapshot? = nil,
-        snapshotObserver: SnapshotObserver? = nil
+        snapshotObserver: SnapshotObserver? = nil,
+        reportsUploadMonthSummaries: Bool = false
     ) async throws -> MonthManifestStore {
         let localURL = Self.makeLocalManifestURL(year: year, month: month)
 
@@ -339,7 +345,8 @@ extension MonthManifestStore {
             liteWriteOwnership: assertOwnership,
             liteMonthsListing: liteMonthsListing,
             stepLogger: stepLogger,
-            snapshotObserver: snapshotObserver
+            snapshotObserver: snapshotObserver,
+            reportsUploadMonthSummaries: reportsUploadMonthSummaries
         )
         try store.seedDatabase(seed)
         try store.reloadCache()
@@ -444,6 +451,7 @@ extension MonthManifestStore {
         liteMonthsListing: LiteMonthsListingSnapshot? = nil,
         surfaceDownloadNotFound: Bool = false,
         surfaceDownloadFailure: Bool = false,
+        mapDownloadFailure: (@Sendable (Error) -> Error)? = nil,
         snapshotObserver: SnapshotObserver? = nil
     ) async throws -> MonthManifestStore? {
         let monthRelativePath = String(format: "%04d/%02d", year, month)
@@ -466,6 +474,9 @@ extension MonthManifestStore {
             // initial-download absence. The default keeps the nil "couldn't load" contract for other callers.
             if surfaceDownloadNotFound, RemoteFaultLite.classify(error) == .notFound {
                 throw Self.makeManifestDownloadNotFoundError(manifestPath: monthRelativePath, underlying: error)
+            }
+            if let mapDownloadFailure {
+                throw mapDownloadFailure(error)
             }
             if surfaceDownloadFailure {
                 throw error

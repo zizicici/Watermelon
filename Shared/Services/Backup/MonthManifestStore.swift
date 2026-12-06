@@ -121,7 +121,13 @@ final class MonthManifestStore {
     // finders below would scan all assets and rebuild link Sets per call → O(N²) per month
     // when the manifest fills up.
     private var linkKeySetByFingerprint: [Data: Set<LinkKey>] = [:]
+    private struct ResourceReferences {
+        var fingerprints = Set<Data>()
+        var displayableAssetCount = 0
+    }
     private var assetsByResourceHash: [Data: Set<Data>] = [:]
+    private var uploadReferencesByHash: [Data: ResourceReferences]?
+    private(set) var uploadMonthSummary: BackupUploadMonthSummary?
 
     var remoteFilesByName: [String: RemoteFileMetadata] = [:]
     var existingFileNameSet: Set<String> = []
@@ -133,6 +139,7 @@ final class MonthManifestStore {
     enum SnapshotEvent: Sendable {
         case confirmed(RemoteLibraryMonthDelta, remoteChanged: Bool)
         case removed(LibraryMonthKey)
+        case uncertainMonth(LibraryMonthKey)
         case uncertain
     }
     typealias SnapshotObserver = @Sendable (SnapshotEvent) -> Void
@@ -157,7 +164,8 @@ final class MonthManifestStore {
         liteWriteOwnership: RepoOwnershipGates? = nil,
         liteMonthsListing: LiteMonthsListingSnapshot? = nil,
         stepLogger: MonthManifestStepLogger? = nil,
-        snapshotObserver: SnapshotObserver? = nil
+        snapshotObserver: SnapshotObserver? = nil,
+        reportsUploadMonthSummaries: Bool = false
     ) {
         self.client = client
         self.basePath = basePath
@@ -173,6 +181,10 @@ final class MonthManifestStore {
         self.liteMonthsListing = liteMonthsListing
         self.stepLogger = stepLogger
         self.snapshotObserver = snapshotObserver
+        if reportsUploadMonthSummaries {
+            uploadReferencesByHash = [:]
+            uploadMonthSummary = .init(month: LibraryMonthKey(year: year, month: month))
+        }
     }
 
     deinit {
@@ -244,7 +256,7 @@ final class MonthManifestStore {
         // Intersect over each hash bucket; if any hash has no asset, no enclosing exists.
         var candidates: Set<Data>?
         for r in resources {
-            guard let bucket = assetsByResourceHash[r.hash], !bucket.isEmpty else { return nil }
+            guard let bucket = assetsReferencingResource(r.hash), !bucket.isEmpty else { return nil }
             if let existing = candidates {
                 let inter = existing.intersection(bucket)
                 if inter.isEmpty { return nil }
@@ -273,7 +285,7 @@ final class MonthManifestStore {
         // links are a subset of resources' tuples → its hashes are necessarily a subset too.
         var candidates: Set<Data> = []
         for r in resources {
-            if let bucket = assetsByResourceHash[r.hash] { candidates.formUnion(bucket) }
+            if let bucket = assetsReferencingResource(r.hash) { candidates.formUnion(bucket) }
         }
         if candidates.isEmpty { return [] }
         let needed = Self.linkKeySet(fromTuples: resources)
@@ -306,32 +318,77 @@ final class MonthManifestStore {
     func rebuildLinkIndexes() {
         linkKeySetByFingerprint.removeAll(keepingCapacity: true)
         assetsByResourceHash.removeAll(keepingCapacity: true)
+        uploadReferencesByHash?.removeAll(keepingCapacity: true)
         linkKeySetByFingerprint.reserveCapacity(assetLinksByFingerprint.count)
+        uploadMonthSummary = uploadMonthSummary.map { .init(month: $0.month) }
         for (fingerprint, links) in assetLinksByFingerprint {
-            linkKeySetByFingerprint[fingerprint] = Self.linkKeySet(fromLinks: links)
-            for link in links {
-                assetsByResourceHash[link.resourceHash, default: []].insert(fingerprint)
-            }
+            indexAddAsset(fingerprint: fingerprint, links: links)
         }
     }
 
     private func indexAddAsset(fingerprint: Data, links: [RemoteAssetResourceLink]) {
         linkKeySetByFingerprint[fingerprint] = Self.linkKeySet(fromLinks: links)
-        for link in links {
-            assetsByResourceHash[link.resourceHash, default: []].insert(fingerprint)
+        if uploadReferencesByHash != nil {
+            for link in links {
+                uploadReferencesByHash?[link.resourceHash, default: ResourceReferences()].fingerprints.insert(fingerprint)
+            }
+            updateUploadMonthSummary(for: fingerprint, by: 1)
+        } else {
+            for link in links { assetsByResourceHash[link.resourceHash, default: []].insert(fingerprint) }
         }
     }
 
     private func indexRemoveAsset(fingerprint: Data) {
+        updateUploadMonthSummary(for: fingerprint, by: -1)
         if let oldLinks = assetLinksByFingerprint[fingerprint] {
             for link in oldLinks {
-                assetsByResourceHash[link.resourceHash]?.remove(fingerprint)
-                if assetsByResourceHash[link.resourceHash]?.isEmpty == true {
-                    assetsByResourceHash.removeValue(forKey: link.resourceHash)
+                let hash = link.resourceHash
+                if uploadReferencesByHash != nil {
+                    uploadReferencesByHash?[hash]?.fingerprints.remove(fingerprint)
+                    if uploadReferencesByHash?[hash]?.fingerprints.isEmpty == true { uploadReferencesByHash?[hash] = nil }
+                } else {
+                    assetsByResourceHash[hash]?.remove(fingerprint)
+                    if assetsByResourceHash[hash]?.isEmpty == true { assetsByResourceHash[hash] = nil }
                 }
             }
         }
         linkKeySetByFingerprint.removeValue(forKey: fingerprint)
+    }
+
+    private func assetsReferencingResource(_ hash: Data) -> Set<Data>? {
+        uploadReferencesByHash?[hash]?.fingerprints ?? assetsByResourceHash[hash]
+    }
+
+    private func updateUploadMonthSummary(for fingerprint: Data, by change: Int) {
+        guard var summary = uploadMonthSummary, assetsByFingerprint[fingerprint] != nil,
+              let links = assetLinksByFingerprint[fingerprint] else { return }
+        let roles = links.compactMap { itemsByHash[$0.resourceHash] != nil ? $0.role : nil }
+        guard ResourceRole.containsRealMedia(roles) else { return }
+
+        if ResourceRole.classify(roles: roles).isVideo { summary.videoCount += change }
+        else { summary.photoCount += change }
+        var seen = Set<Data>()
+        for link in links {
+            let hash = link.resourceHash
+            guard seen.insert(hash).inserted, let resource = findResourceByHash(hash),
+                  let previous = uploadReferencesByHash?[hash]?.displayableAssetCount else { continue }
+            let count = previous + change
+            uploadReferencesByHash?[hash]?.displayableAssetCount = count
+            if previous == 0 { summary.totalSizeBytes += resource.fileSize }
+            else if count == 0 { summary.totalSizeBytes -= resource.fileSize }
+        }
+        uploadMonthSummary = summary
+    }
+
+    private func updateResources(affecting hashes: some Sequence<Data>, _ update: () -> Void) {
+        guard uploadMonthSummary != nil else { update(); return }
+        var affected = Set<Data>()
+        for hash in hashes {
+            if let fingerprints = assetsReferencingResource(hash) { affected.formUnion(fingerprints) }
+        }
+        for fingerprint in affected { updateUploadMonthSummary(for: fingerprint, by: -1) }
+        update()
+        for fingerprint in affected { updateUploadMonthSummary(for: fingerprint, by: 1) }
     }
 
     func findByFileName(_ fileName: String) -> RemoteManifestResource? {
@@ -430,12 +487,12 @@ final class MonthManifestStore {
             )
         }
 
-        if let old = itemsByFileName[item.fileName], old.contentHash != item.contentHash {
-            itemsByHash[old.contentHash] = nil
+        let oldHash = itemsByFileName[item.fileName]?.contentHash
+        updateResources(affecting: oldHash.map { [$0, item.contentHash] } ?? [item.contentHash]) {
+            if let oldHash, oldHash != item.contentHash { itemsByHash[oldHash] = nil }
+            itemsByFileName[item.fileName] = item
+            itemsByHash[item.contentHash] = item.fileName
         }
-
-        itemsByFileName[item.fileName] = item
-        itemsByHash[item.contentHash] = item.fileName
         existingFileNameSet.insert(item.fileName)
         collisionKeysCache?.insert(RemoteFileNaming.collisionKey(for: item.fileName))
         dirty = true
@@ -669,10 +726,12 @@ final class MonthManifestStore {
             }
         }
 
-        for resource in resources {
-            itemsByFileName[resource.fileName] = resource
-            itemsByHash[resource.contentHash] = resource.fileName
-            markRemoteFile(name: resource.fileName, size: resource.fileSize)
+        updateResources(affecting: hashes) {
+            for resource in resources {
+                itemsByFileName[resource.fileName] = resource
+                itemsByHash[resource.contentHash] = resource.fileName
+                markRemoteFile(name: resource.fileName, size: resource.fileSize)
+            }
         }
         assetsByFingerprint[asset.assetFingerprint] = asset
         assetLinksByFingerprint[asset.assetFingerprint] = links
@@ -738,7 +797,7 @@ final class MonthManifestStore {
             for link in assetLinksByFingerprint[fingerprint] ?? [] {
                 let hash = link.resourceHash
                 guard itemsByHash[hash] != nil, !alreadyMissing.contains(hash), !orphaned.contains(hash) else { continue }
-                let survivingRealOwner = (assetsByResourceHash[hash] ?? []).contains {
+                let survivingRealOwner = (assetsReferencingResource(hash) ?? []).contains {
                     !removedFingerprints.contains($0) && assetsByFingerprint[$0] != nil
                 }
                 if !survivingRealOwner { orphaned.insert(hash) }
@@ -872,16 +931,16 @@ final class MonthManifestStore {
             indexRemoveAsset(fingerprint: fingerprint)
             assetLinksByFingerprint.removeValue(forKey: fingerprint)
         }
-        var anyFileNameRemoved = false
-        for hash in actualMissing {
-            guard let fileName = itemsByHash.removeValue(forKey: hash) else { continue }
-            itemsByFileName.removeValue(forKey: fileName)
-            if remoteFilesByName[fileName] == nil {
-                existingFileNameSet.remove(fileName)
-                anyFileNameRemoved = true
+        updateResources(affecting: actualMissing) {
+            for hash in actualMissing {
+                guard let fileName = itemsByHash.removeValue(forKey: hash) else { continue }
+                itemsByFileName.removeValue(forKey: fileName)
+                if remoteFilesByName[fileName] == nil {
+                    existingFileNameSet.remove(fileName)
+                    collisionKeysCache = nil
+                }
             }
         }
-        if anyFileNameRemoved { collisionKeysCache = nil }
         dirty = true
 
         return CleanupMissingResourcesResult(

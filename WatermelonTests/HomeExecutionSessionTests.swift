@@ -138,10 +138,8 @@ final class HomeExecutionSessionTests: XCTestCase {
     }
 
     private func markUploading(_ session: inout HomeExecutionSession, _ month: LibraryMonthKey) {
-        _ = session.handleUploadProgress(
-            startedUploadProgress([month]),
-            now: 0,
-            syncThrottleInterval: 0
+        session.handleUploadProgress(
+            startedUploadProgress([month])
         )
     }
 
@@ -290,16 +288,14 @@ final class HomeExecutionSessionTests: XCTestCase {
         let downloadMonth = LibraryMonthKey(year: 2026, month: 2)
         session.enter(backup: [backupMonth], download: [downloadMonth], complement: [], localAssetIDs: { _ in ["a"] })
         markUploading(&session, backupMonth)
-        _ = session.handleUploadProgress(
+        session.handleUploadProgress(
             BackupSessionAsyncBridge.UploadProgress(
                 newlyStartedMonths: [],
                 newlyCompletedMonths: [backupMonth],
                 newlyLocalUploadDoneMonths: [],
                 newlyICloudUploadStartedMonths: [],
                 processedCountByMonth: [:]
-            ),
-            now: 0,
-            syncThrottleInterval: 0
+            )
         )
         XCTAssertEqual(session.monthPlans[backupMonth]?.phase, .completed)
 

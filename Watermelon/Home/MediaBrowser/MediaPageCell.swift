@@ -43,6 +43,7 @@ final class MediaPageCell: UICollectionViewCell {
 
     private var loadTask: Task<Void, Never>?
     private var videoTask: Task<Void, Never>?
+    private var displayedLivePhoto: PHLivePhoto?
     private var playerController: AVPlayerViewController?
     private var videoTempURL: URL?
 
@@ -101,6 +102,7 @@ final class MediaPageCell: UICollectionViewCell {
         imageView.image = nil
         livePhotoView.stopPlayback()
         livePhotoView.livePhoto = nil
+        displayedLivePhoto = nil
         apply(.idle)
     }
 
@@ -142,6 +144,7 @@ final class MediaPageCell: UICollectionViewCell {
                         guard let self, !Task.isCancelled,
                               self.configurationGeneration == generation,
                               self.itemToken == token else { return false }
+                        self.displayedLivePhoto = live
                         self.livePhotoView.livePhoto = live
                         self.apply(.livePhoto)
                         if self.isActive { self.livePhotoView.startPlayback(with: .full) }

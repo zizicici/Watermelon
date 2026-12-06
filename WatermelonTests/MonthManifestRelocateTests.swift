@@ -1613,7 +1613,7 @@ final class MonthManifestRelocateTests: XCTestCase {
             assetResourceLinks: [TestFixtures.remoteLink(year: year, month: month, assetFingerprint: fp, resourceHash: Data([0xAA]))],
             onlyIfOwnedBy: nil
         )
-        XCTAssertNotNil(service.snapshotCache.monthRawData(for: monthKey), "precondition: the stale cache holds the month")
+        XCTAssertNotNil(service.snapshotCache.monthSnapshot(for: monthKey).delta, "precondition: the stale cache holds the month")
 
         do {
             _ = service.snapshotCache.claimIfUnowned(profileKey: service.snapshotCache.currentProfileKey() ?? "verify-test")
@@ -1627,7 +1627,7 @@ final class MonthManifestRelocateTests: XCTestCase {
         }
 
         XCTAssertNil(
-            service.snapshotCache.monthRawData(for: monthKey),
+            service.snapshotCache.monthSnapshot(for: monthKey).delta,
             "owned verify proving the canonical absent must evict the stale cached month"
         )
     }
@@ -1649,7 +1649,7 @@ final class MonthManifestRelocateTests: XCTestCase {
             assetResourceLinks: [TestFixtures.remoteLink(year: year, month: month, assetFingerprint: fp, resourceHash: Data([0xBB]))],
             onlyIfOwnedBy: nil
         )
-        XCTAssertNotNil(service.snapshotCache.monthRawData(for: monthKey), "precondition: the stale cache holds the month")
+        XCTAssertNotNil(service.snapshotCache.monthSnapshot(for: monthKey).delta, "precondition: the stale cache holds the month")
 
         do {
             _ = service.snapshotCache.claimIfUnowned(profileKey: service.snapshotCache.currentProfileKey() ?? "verify-test")
@@ -1664,7 +1664,7 @@ final class MonthManifestRelocateTests: XCTestCase {
         }
 
         XCTAssertNil(
-            service.snapshotCache.monthRawData(for: monthKey),
+            service.snapshotCache.monthSnapshot(for: monthKey).delta,
             "owned verify proving the canonical invalid must evict the stale cached month"
         )
     }
@@ -1686,7 +1686,7 @@ final class MonthManifestRelocateTests: XCTestCase {
             assetResourceLinks: [TestFixtures.remoteLink(year: year, month: month, assetFingerprint: fp, resourceHash: Data([0xBB]))],
             onlyIfOwnedBy: nil
         )
-        XCTAssertNotNil(service.snapshotCache.monthRawData(for: monthKey), "precondition: the stale cache holds the month")
+        XCTAssertNotNil(service.snapshotCache.monthSnapshot(for: monthKey).delta, "precondition: the stale cache holds the month")
 
         do {
             _ = service.snapshotCache.claimIfUnowned(profileKey: service.snapshotCache.currentProfileKey() ?? "verify-test")
@@ -1700,7 +1700,7 @@ final class MonthManifestRelocateTests: XCTestCase {
         }
 
         XCTAssertNil(
-            service.snapshotCache.monthRawData(for: monthKey),
+            service.snapshotCache.monthSnapshot(for: monthKey).delta,
             "a clear download not-found must evict the stale cached month like a metadata-nil canonical"
         )
     }
@@ -1710,9 +1710,9 @@ final class MonthManifestRelocateTests: XCTestCase {
     func testOwnedVerifyTransientDownloadFaultKeepsStaleCache() async throws {
         let client = InMemoryRemoteStorageClient()
         let monthKey = LibraryMonthKey(year: year, month: month)
+        let otherMonth = LibraryMonthKey(year: year, month: month + 1)
         let litePath = liteLayout.manifestAbsolutePath(basePath: basePath, year: year, month: month)
         await client.seedFile(path: litePath, data: Data([0x01]))
-        await client.enqueueDownloadError(RemoteErrorFixtures.retryable)
         let service = RemoteIndexSyncService()
         let fp = Data([0xFD])
         service.snapshotCache.replaceMonth(
@@ -1722,21 +1722,35 @@ final class MonthManifestRelocateTests: XCTestCase {
             assetResourceLinks: [TestFixtures.remoteLink(year: year, month: month, assetFingerprint: fp, resourceHash: Data([0xBB]))],
             onlyIfOwnedBy: nil
         )
-        XCTAssertNotNil(service.snapshotCache.monthRawData(for: monthKey), "precondition: the stale cache holds the month")
+        XCTAssertNotNil(service.snapshotCache.monthSnapshot(for: monthKey).delta, "precondition: the stale cache holds the month")
 
-        do {
-            _ = service.snapshotCache.claimIfUnowned(profileKey: service.snapshotCache.currentProfileKey() ?? "verify-test")
-            try await MonthManifestStore.verifyMonth(
-                client: client, basePath: basePath, month: monthKey, layout: .lite, assertOwnership: .uniform({}),
-                snapshotObserver: service.snapshotCache.snapshotObserver(profileKey: service.snapshotCache.currentProfileKey() ?? "verify-test"))
-            XCTFail("a transient download fault still throws the missing-manifest signal")
-        } catch {
-            let ns = error as NSError
-            XCTAssertTrue(ns.domain == "RemoteIndexSyncService" && ns.code == -1, "expected the continuable missing-manifest signal")
+        let profileKey = "verify-test"
+        XCTAssertTrue(service.snapshotCache.claimIfUnowned(profileKey: profileKey))
+        let faults: [(fault: Error, wholeRepository: Bool)] = [
+            (RemoteErrorFixtures.retryable, false),
+            (RemoteStorageClientError.notConnected, true)
+        ]
+        for (fault, wholeRepository) in faults {
+            await client.enqueueDownloadError(fault)
+            do {
+                try await MonthManifestStore.verifyMonth(
+                    client: client, basePath: basePath, month: monthKey, layout: .lite, assertOwnership: .uniform({}),
+                    snapshotObserver: service.snapshotCache.snapshotObserver(profileKey: profileKey))
+                XCTFail("a transient download fault still throws the missing-manifest signal")
+            } catch {
+                let ns = error as NSError
+                XCTAssertTrue(ns.domain == "RemoteIndexSyncService" && ns.code == -1, "expected the continuable missing-manifest signal")
+                let underlying = try XCTUnwrap(ns.userInfo[NSUnderlyingErrorKey] as? NSError)
+                XCTAssertEqual(underlying.domain, (fault as NSError).domain)
+                XCTAssertEqual(underlying.code, (fault as NSError).code)
+                XCTAssertTrue(HomeExecutionCoordinator.shouldContinueDownloadAfterVerifyFailure(error))
+            }
+            XCTAssertFalse(service.snapshotCache.monthSnapshot(for: monthKey).isAuthoritative)
+            XCTAssertEqual(service.snapshotCache.monthSnapshot(for: otherMonth).isAuthoritative, !wholeRepository)
         }
 
         XCTAssertNotNil(
-            service.snapshotCache.monthRawData(for: monthKey),
+            service.snapshotCache.monthSnapshot(for: monthKey).delta,
             "a transient download fault must keep last-known-good cache, not evict it"
         )
     }
@@ -1771,8 +1785,8 @@ final class MonthManifestRelocateTests: XCTestCase {
             _ = try await store.flushToRemote()
         }
 
-        // The corrective flush during verify trips a retryable transport fault before it can persist the prune.
-        await client.enqueueUploadError(RemoteErrorFixtures.retryable)
+        // The connection drops before the corrective flush can persist the prune.
+        await client.enqueueUploadError(RemoteStorageClientError.notConnected)
 
         let service = RemoteIndexSyncService()
         do {
@@ -1787,6 +1801,8 @@ final class MonthManifestRelocateTests: XCTestCase {
                 ns.domain == "RemoteIndexSyncService" && ns.code == -3,
                 "expected the reconcile-flush-failed fail-closed signal, got \(ns.domain)/\(ns.code)"
             )
+            XCTAssertTrue(RemoteFaultLite.isRepositoryUnavailable(error))
+            XCTAssertFalse(service.snapshotCache.monthSnapshot(for: .init(year: year, month: month + 1)).isAuthoritative)
             XCTAssertFalse(
                 HomeExecutionCoordinator.shouldContinueDownloadAfterVerifyFailure(error),
                 "a download must not continue over a manifest the verify proved invalid but could not durably correct"
@@ -1839,6 +1855,8 @@ final class MonthManifestRelocateTests: XCTestCase {
                 ns.domain == "RemoteIndexSyncService" && ns.code == -3,
                 "expected the reconcile-flush-failed fail-closed signal, got \(ns.domain)/\(ns.code)"
             )
+            XCTAssertEqual(RemoteFaultLite.classify(error), .retryable)
+            XCTAssertTrue(service.snapshotCache.monthSnapshot(for: .init(year: year, month: month + 1)).isAuthoritative)
             XCTAssertFalse(
                 HomeExecutionCoordinator.shouldContinueDownloadAfterVerifyFailure(error),
                 "a download must not continue over a manifest the verify proved invalid but could not durably correct"
@@ -1867,7 +1885,7 @@ final class MonthManifestRelocateTests: XCTestCase {
             assetResourceLinks: [TestFixtures.remoteLink(year: year, month: month, assetFingerprint: fp, resourceHash: Data([0xBB]))],
             onlyIfOwnedBy: nil
         )
-        XCTAssertNotNil(service.snapshotCache.monthRawData(for: monthKey), "precondition: the cache holds the month")
+        XCTAssertNotNil(service.snapshotCache.monthSnapshot(for: monthKey).delta, "precondition: the cache holds the month")
 
         do {
             _ = service.snapshotCache.claimIfUnowned(profileKey: service.snapshotCache.currentProfileKey() ?? "verify-test")
@@ -1888,7 +1906,7 @@ final class MonthManifestRelocateTests: XCTestCase {
         }
 
         XCTAssertNotNil(
-            service.snapshotCache.monthRawData(for: monthKey),
+            service.snapshotCache.monthSnapshot(for: monthKey).delta,
             "a later schema-flush/read-back failure must not evict the valid month's cache"
         )
     }

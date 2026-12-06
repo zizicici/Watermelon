@@ -556,7 +556,7 @@ final class MediaBrowserGridViewController: UIViewController {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            MainActor.assumeIsolated { self?.sessionChanged() }
+            MainActor.assumeIsolated { _ = self?.reconcileSession() }
         })
         runtimeObservers.insert(center.addObserver(
             forName: .MediaBrowserThumbnailDidStore,
@@ -616,6 +616,7 @@ final class MediaBrowserGridViewController: UIViewController {
     }
 
     private func presenceChanged() {
+        guard !reconcileSession() else { return }
         reloadRespectingActionGate(trigger: "presence")
     }
 
@@ -654,7 +655,7 @@ final class MediaBrowserGridViewController: UIViewController {
         }
     }
 
-    private func refreshVisibleThumbnails() {
+    private func refreshVisibleThumbnails(retryUnavailable: Bool = true) {
         guard isRefreshActive else { return }
         let forceReload = thumbnailReloadTracker.shouldApply(readyThumbnailReloadGeneration)
         for indexPath in collectionView.indexPathsForVisibleItems {
@@ -663,7 +664,10 @@ final class MediaBrowserGridViewController: UIViewController {
             if forceReload {
                 cell.reloadThumbnail(item: item, source: source)
             } else {
-                cell.beginLoading(item: item, source: source)
+                let retriesAfterCatalogRefresh: Bool
+                if case .remoteLibrary = item.id { retriesAfterCatalogRefresh = true }
+                else { retriesAfterCatalogRefresh = retryUnavailable }
+                cell.beginLoading(item: item, source: source, retryUnavailable: retriesAfterCatalogRefresh)
             }
         }
         if forceReload { thumbnailReloadTracker.markApplied(readyThumbnailReloadGeneration) }
@@ -745,21 +749,24 @@ final class MediaBrowserGridViewController: UIViewController {
         control.selectedSegmentIndex = specs.firstIndex(where: { $0.mode == currentMode }) ?? 0
     }
 
-    private func sessionChanged() {
+    @discardableResult
+    private func reconcileSession() -> Bool {
         refreshSegmentAvailability()
         let newToken = sessionToken()
-        guard newToken != sourceToken else { return }   // same profile/session → nothing went stale
+        guard newToken != sourceToken else { return false }
         sourceToken = newToken
         if isMediaDrop, currentMode == .local {
             recomputeBatchBar()
-            return
+            return true
         }
         exitSelection()
-        // Local content is session-independent, but its presence badges (.both) are computed against the
-        // remote snapshot — recompute them for the new session without rebuilding the source.
+        // Local presence may capture the previous node's month-matching rules.
         if currentMode == .local {
+            if let spec = specs.first(where: { $0.mode == .local }) {
+                sourceLease = MediaBrowserSourceLease(spec.makeSource())
+            }
             load(trigger: "session")
-            return
+            return true
         }
         // Remote/merged: the source (and any presented viewer built on it) now points at the wrong / gone
         // node. Close the viewer, then rebuild the current mode with the new session — or fall back to local.
@@ -767,6 +774,7 @@ final class MediaBrowserGridViewController: UIViewController {
         let target = specs.first(where: { $0.mode == currentMode && $0.isAvailable() })
             ?? specs.first(where: { $0.mode == .local })
         if let target { switchTo(spec: target, trigger: "session") }
+        return true
     }
 
     private func refreshSegmentAvailability() {
@@ -984,6 +992,7 @@ final class MediaBrowserGridViewController: UIViewController {
                 let viewerPageOrder = (self?.presentedViewController as? MediaBrowserViewerViewController)?.pageOrder
                 let (snapshot, viewerPages) = await withCancellableDetachedValue(priority: .userInitiated) {
                     let snapshot = MediaBrowserSnapshot(sections: content.sections, localFingerprintAliases: content.localFingerprintAliases,
+                                                        localFingerprintAliasMonths: content.localFingerprintAliasMonths,
                                                         filter: filter, mediaFilter: mediaFilter, sortOrder: sortOrder)
                     return (snapshot, viewerPageOrder?.reconciling(with: snapshot))
                 }
@@ -1023,7 +1032,8 @@ final class MediaBrowserGridViewController: UIViewController {
                         self.load(trigger: "monthGroupingTimeZone")
                         return
                     }
-                    let isCurrent = self.contentGeneration == contentGeneration
+                    let sourceIsCurrent = content.isCurrent()
+                    let isCurrent = self.contentGeneration == contentGeneration && sourceIsCurrent
                     self.loadedContent = isCurrent ? LoadedContent(content: content, includesFileSizes: includesFileSizes,
                                                                  monthGroupingTimeZone: monthGroupingTimeZone) : nil
                     let changedItemIDs = snapshot.sortOrder == self.browserSnapshot.sortOrder
@@ -1031,7 +1041,10 @@ final class MediaBrowserGridViewController: UIViewController {
                         : Set(snapshot.itemIDs)
                     self.browserSession.replace(with: snapshot)
                     if !isCurrent { self.browserSession.invalidate() }
-                    self.isScopeReloading = false
+                    self.isScopeReloading = !sourceIsCurrent
+                    if !sourceIsCurrent, self.contentGeneration == contentGeneration, staleAttempt < 5 {
+                        self.reloadScheduler.request(.init(trigger: "staleRetry", staleAttempt: staleAttempt + 1))
+                    }
                     self.applySnapshot(
                         reconfiguring: changedItemIDs,
                         thumbnailReloadGeneration: thumbnailReloadGeneration,
@@ -1115,12 +1128,11 @@ final class MediaBrowserGridViewController: UIViewController {
                 )
                 guard let self, loadGeneration == nil || self.loadGeneration == loadGeneration else { return }
                 self.refreshVisibleSelectionOverlays()
-                guard let thumbnailReloadGeneration,
-                      let loadGeneration,
-                      self.loadGeneration == loadGeneration,
-                      self.thumbnailReloadTracker.shouldApply(thumbnailReloadGeneration) else { return }
-                self.readyThumbnailReloadGeneration = max(self.readyThumbnailReloadGeneration, thumbnailReloadGeneration)
-                self.refreshVisibleThumbnails()
+                if let thumbnailReloadGeneration,
+                   self.thumbnailReloadTracker.shouldApply(thumbnailReloadGeneration) {
+                    self.readyThumbnailReloadGeneration = max(self.readyThumbnailReloadGeneration, thumbnailReloadGeneration)
+                }
+                self.refreshVisibleThumbnails(retryUnavailable: false)
             }
         }
     }
@@ -1143,21 +1155,13 @@ final class MediaBrowserGridViewController: UIViewController {
         let transferLocalHeader = UIView()
         let transferFileHeader = UIView()
         let transferFileHeaderLabel = UILabel()
-        let headerBackgroundColor = UIColor.materialSurface(
-            light: .Material.Green._100,
-            darkTint: .Material.Green._200,
-            darkAlpha: 0.16
-        )
         view.addSubview(transferTopBar)
         transferTopBar.addSubview(transferLocalHeader)
         transferTopBar.addSubview(transferFileHeader)
-        transferLocalHeader.backgroundColor = headerBackgroundColor
-        transferFileHeader.backgroundColor = headerBackgroundColor
+        transferLocalHeader.backgroundColor = HomeHeaderStyle.backgroundColor
+        transferFileHeader.backgroundColor = HomeHeaderStyle.backgroundColor
 
-        let headerTextColor = UIColor.materialOnContainer(
-            light: .Material.Green._900,
-            dark: .Material.Green._100
-        )
+        let headerTextColor = HomeHeaderStyle.textColor
         configureTransferLocalLibraryButton(color: headerTextColor)
         configureTransferHeaderLabel(
             transferFileHeaderLabel,
@@ -1204,7 +1208,7 @@ final class MediaBrowserGridViewController: UIViewController {
             transferTopBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             transferTopBar.bottomAnchor.constraint(
                 equalTo: view.safeAreaLayoutGuide.topAnchor,
-                constant: HomeHeaderLayout.areaHeight
+                constant: HomeHeaderStyle.areaHeight
             ),
             transferLocalHeader.topAnchor.constraint(equalTo: transferTopBar.topAnchor),
             transferLocalHeader.leadingAnchor.constraint(equalTo: transferTopBar.leadingAnchor),
@@ -1217,14 +1221,14 @@ final class MediaBrowserGridViewController: UIViewController {
             localContent.centerXAnchor.constraint(equalTo: transferLocalHeader.centerXAnchor),
             localContent.centerYAnchor.constraint(
                 equalTo: view.safeAreaLayoutGuide.topAnchor,
-                constant: HomeHeaderLayout.areaHeight / 2
+                constant: HomeHeaderStyle.areaHeight / 2
             ),
             localContent.leadingAnchor.constraint(greaterThanOrEqualTo: transferLocalHeader.leadingAnchor, constant: 12),
             localContent.trailingAnchor.constraint(lessThanOrEqualTo: transferLocalHeader.trailingAnchor, constant: -12),
             fileContent.centerXAnchor.constraint(equalTo: transferFileHeader.centerXAnchor),
             fileContent.centerYAnchor.constraint(
                 equalTo: view.safeAreaLayoutGuide.topAnchor,
-                constant: HomeHeaderLayout.areaHeight / 2
+                constant: HomeHeaderStyle.areaHeight / 2
             ),
             fileContent.leadingAnchor.constraint(greaterThanOrEqualTo: transferFileHeader.leadingAnchor, constant: 12),
             fileContent.trailingAnchor.constraint(lessThanOrEqualTo: transferFileHeader.trailingAnchor, constant: -12),
@@ -2651,11 +2655,12 @@ final class MediaBrowserGridViewController: UIViewController {
     private func updateBatchToolbar() {
         let result = selection.summary.actions
         let remoteReady = actionRunner.isRemoteReachable && presenceIndex.isRemotePresenceAuthoritative
+        let deleteTargets = batchDeleteTargets
         var actions: [BatchToolbarAction] = []
         if isSelecting {
             if result.showsUpload && remoteReady { actions.append(.upload) }
             if result.showsDownload && remoteReady { actions.append(.download) }
-            if result.showsDelete { actions.append(.delete) }
+            if !deleteTargets.isEmpty { actions.append(.delete) }
         }
         if actions != renderedBatchActions {
             renderedBatchActions = actions
@@ -2674,14 +2679,16 @@ final class MediaBrowserGridViewController: UIViewController {
             item.isEnabled = canInteractWithSelection && actions.contains(action)
             if action == .delete {
                 let revision = selection.revision
-                item.menu = MediaBrowserDeleteMenu.make(targets: batchDeleteTargets) { target in
+                item.menu = MediaBrowserDeleteMenu.make(targets: deleteTargets) { target in
                     let count: Int
                     switch target {
                     case .local: count = selection.summary.deviceCount
                     case .remote: count = selection.summary.remoteCount
                     case .all: count = selection.summary.count
                     }
-                    return UIAction(title: "\(target.title) (\(count.formatted()))", attributes: .destructive) { [weak self] _ in
+                    let title = selection.summary.count == 1 && actionRunner.usesRemoteLibraryOperations && target != .local
+                        ? target.title : "\(target.title) (\(count.formatted()))"
+                    return UIAction(title: title, attributes: .destructive) { [weak self] _ in
                         guard let self, self.selection.revision == revision else { return }
                         self.runBatchAction(.delete(target))
                     }
@@ -2761,7 +2768,10 @@ final class MediaBrowserGridViewController: UIViewController {
     }
 
     private var batchDeleteTargets: [MediaBrowserDeleteTarget] {
-        selection.summary.actions.deleteTargets
+        let targets = selection.summary.actions.deleteTargets
+        guard selection.summary.count == 1, targets.contains(.remote), let item = selectedMediaItems().first,
+              actionRunner.canDeletePeerItem(item) == false else { return targets }
+        return targets.filter { $0 == .local }
     }
 
     private func batchToolbarItem(for action: BatchToolbarAction) -> UIBarButtonItem {
@@ -3167,6 +3177,34 @@ private final class MediaBrowserHeaderView: UICollectionReusableView {
 
 @MainActor
 private final class MediaBrowserGridCell: UICollectionViewCell {
+    private struct ThumbnailSource: Equatable {
+        let id: MediaBrowserItemID
+        let kind: AlbumMediaKind
+        let localIdentifier: String?
+        let fingerprint: Data?
+        let photoContentHash: Data?
+        var peerCreationDateMs: Int64?
+        var peerModificationDateMs: Int64?
+        var peerAssetRevision: String?
+
+        init(item: MediaBrowserItem) {
+            id = item.id
+            kind = item.kind
+            localIdentifier = item.localIdentifier
+            fingerprint = item.fingerprint
+            photoContentHash = item.photoContentHash
+            if case .remoteLibrary = item.id, case .remote(let reference, _) = item.backing {
+                peerCreationDateMs = item.creationDateMs
+                peerModificationDateMs = reference.libraryAssetModificationDateMs
+                peerAssetRevision = reference.libraryAssetRevision
+            }
+        }
+    }
+
+    private enum ThumbnailResult {
+        case loaded, unavailable
+    }
+
     private let imageView = UIImageView()
     private let bottomGradientView = GradientView(
         colors: [UIColor.black.withAlphaComponent(0.0), UIColor.black.withAlphaComponent(0.52)],
@@ -3187,8 +3225,8 @@ private final class MediaBrowserGridCell: UICollectionViewCell {
     private var selectionInteraction = MediaBrowserSelectionInteraction.thumbnail
     private let selectionDragGesture = UILongPressGestureRecognizer()
     private var loadTask: Task<Void, Never>?
-    private var currentItemID: MediaBrowserItemID?
-    private var loadedItemID: MediaBrowserItemID?
+    private var thumbnailSource: ThumbnailSource?
+    private var thumbnailResult: ThumbnailResult?
     private var loadGeneration: UInt64 = 0
     var onSelectionButtonTapped: (() -> Void)?
     var onSelectionDrag: ((UILongPressGestureRecognizer) -> Void)?
@@ -3225,8 +3263,8 @@ private final class MediaBrowserGridCell: UICollectionViewCell {
     override func prepareForReuse() {
         super.prepareForReuse()
         cancelLoading()
-        currentItemID = nil
-        loadedItemID = nil
+        thumbnailSource = nil
+        thumbnailResult = nil
         imageView.image = nil
         bottomGradientView.isHidden = true
         videoIconView.isHidden = true
@@ -3276,11 +3314,13 @@ private final class MediaBrowserGridCell: UICollectionViewCell {
         showsFileSize: Bool = false
     ) {
         self.selectionInteraction = selectionInteraction
-        if currentItemID != item.id {
+        let source = ThumbnailSource(item: item)
+        if thumbnailSource != source {
             cancelLoading()
-            currentItemID = item.id
-            loadedItemID = nil
+            thumbnailSource = source
+            thumbnailResult = nil
             imageView.image = nil
+            needsLoadIconView.isHidden = true
 
             // Small, centered placeholder while the thumbnail loads (not a stretched full-cell symbol).
             placeholderIconView.image = item.isVideo ? Self.videoPlaceholder : Self.photoPlaceholder
@@ -3295,7 +3335,6 @@ private final class MediaBrowserGridCell: UICollectionViewCell {
         incompleteBottomConstraint?.constant = showsFileSize ? -24 : -6
         videoIconView.isHidden = !item.isVideo
         livePhotoIconView.isHidden = !item.isLivePhoto
-        needsLoadIconView.isHidden = true
 
         presenceIconView.image = MediaPresenceStyle.image(for: item.presence, remoteImage: remoteImage)
         presenceIconView.isHidden = !showsPresenceBadge
@@ -3305,8 +3344,10 @@ private final class MediaBrowserGridCell: UICollectionViewCell {
 
     // Load only while actually on screen (willDisplay); cancelled by didEndDisplaying. Skips if the
     // thumbnail is already loaded or a load is already running for this item.
-    func beginLoading(item: MediaBrowserItem, source: MediaBrowserSource) {
-        guard currentItemID == item.id, loadTask == nil, loadedItemID != item.id else { return }
+    func beginLoading(item: MediaBrowserItem, source: MediaBrowserSource, retryUnavailable: Bool = true) {
+        guard loadTask == nil, thumbnailResult != .loaded,
+              retryUnavailable || thumbnailResult != .unavailable,
+              thumbnailSource == ThumbnailSource(item: item) else { return }
         let id = item.id
         let isVideo = item.isVideo
         let generation = loadGeneration
@@ -3315,13 +3356,13 @@ private final class MediaBrowserGridCell: UICollectionViewCell {
             await MainActor.run {
                 guard let self, !Task.isCancelled,
                       self.loadGeneration == generation,
-                      self.currentItemID == id else { return }
+                      self.thumbnailSource?.id == id else { return }
                 self.loadTask = nil
                 if let image {
-                    self.loadedItemID = id
+                    self.thumbnailResult = .loaded
                     self.setThumbnail(image)
                 } else {
-                    self.loadedItemID = nil
+                    self.thumbnailResult = .unavailable
                     self.imageView.image = nil
                     self.placeholderIconView.isHidden = !isVideo
                     self.needsLoadIconView.isHidden = isVideo
@@ -3331,9 +3372,9 @@ private final class MediaBrowserGridCell: UICollectionViewCell {
     }
 
     func reloadThumbnail(item: MediaBrowserItem, source: MediaBrowserSource) {
-        guard currentItemID == item.id else { return }
+        guard thumbnailSource == ThumbnailSource(item: item) else { return }
         cancelLoading()
-        loadedItemID = nil
+        thumbnailResult = nil
         needsLoadIconView.isHidden = true
         if imageView.image == nil {
             placeholderIconView.isHidden = false
@@ -3342,9 +3383,9 @@ private final class MediaBrowserGridCell: UICollectionViewCell {
     }
 
     func applyStoredThumbnail(_ image: UIImage, for item: MediaBrowserItem) {
-        guard currentItemID == item.id else { return }
+        guard thumbnailSource == ThumbnailSource(item: item) else { return }
         cancelLoading()
-        loadedItemID = item.id
+        thumbnailResult = .loaded
         setThumbnail(image)
     }
 

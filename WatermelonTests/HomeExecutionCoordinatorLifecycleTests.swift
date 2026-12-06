@@ -3,6 +3,101 @@ import XCTest
 
 @MainActor
 final class HomeExecutionCoordinatorLifecycleTests: XCTestCase {
+    func testHomeShowsCheckpointInMonthAndTransferStatusInFooterAndStopKeepsLibraryConnected() async throws {
+        let month = LibraryMonthKey(year: 2026, month: 11)
+        let harness = try makeHarness()
+        let fixture = try makePeerFixture(for: harness, readyOffset: 1)
+        XCTAssertTrue(harness.coordinator.enter(backup: [month], download: [], complement: [], peer: fixture.connection))
+        await waitUntil { fixture.sentFrameKinds.contains(.transferChunk) }
+        let state = try XCTUnwrap(harness.coordinator.currentState)
+        XCTAssertEqual(state.progressPercent(for: month, row: nil, intent: .backup, matchedCount: 0), 50)
+        XCTAssertEqual(state.processedCountByMonth[month], 0)
+        XCTAssertEqual(state.statusText, String(localized: "peer.transfer.sending"))
+        harness.coordinator.stop()
+        await waitUntil { !harness.dependencies.appRuntimeFlags.isExecuting }
+        XCTAssertFalse(harness.coordinator.isActive)
+        XCTAssertTrue(fixture.sentFrameKinds.contains(.transferReset))
+        XCTAssertTrue(fixture.connection.isConnected)
+        _ = try await fixture.connection.library.list()
+        let transferSession = try XCTUnwrap(fixture.connection.transfer.sessionID)
+        let stoppedJob = await fixture.disk.outbox(sessionID: transferSession)
+        XCTAssertNil(stoppedJob)
+    }
+
+    func testPeerNewSessionReplansFromDestinationLibraryInsteadOfResumingOldPackage() async throws {
+        let month = LibraryMonthKey(year: 2026, month: 11)
+        let harness = try makeHarness(assetMonths: { ids in [month: ids] }, peerUploadMatches: { ids, view in
+            view.asset(for: "already-imported") == nil ? [] : Set(ids)
+        })
+        let fixture = try makePeerFixture(for: harness, readyOffset: 0)
+        let oldSession = try XCTUnwrap(fixture.connection.transfer.sessionID)
+        XCTAssertTrue(harness.coordinator.enter(backup: [month], download: [], complement: [], peer: fixture.connection))
+        await waitUntil { fixture.sentFrameKinds.contains(.transferChunk) }
+        XCTAssertEqual(fixture.offeredJobIDs.count, 1)
+
+        fixture.dropConnection()
+        await fixture.connection.model.awaitDrain()
+        await waitUntil { harness.coordinator.phase == .uploadPaused }
+        let abandoned = await fixture.disk.outbox(sessionID: oldSession)
+        XCTAssertNil(abandoned)
+        fixture.assets = [.init(handle: "already-imported", creationDateMs: nil, mediaKind: .photo, width: 1, height: 1,
+            durationMs: nil, fingerprintHex: nil, resources: [], indexState: .pending)]
+        fixture.establish()
+        XCTAssertNotEqual(fixture.connection.transfer.sessionID, oldSession)
+        harness.coordinator.resume()
+        await waitUntil { harness.coordinator.phase == .completed }
+        XCTAssertEqual(fixture.comparisonRequests, 2)
+        XCTAssertEqual(fixture.offeredJobIDs.count, 1)
+    }
+
+    func testPeerUploadCompletesWhileFinalCatalogRefreshWaitsForReply() async throws {
+        let month = LibraryMonthKey(year: 2026, month: 11)
+        let harness = try makeHarness(assetMonths: { [month: $0] })
+        let fixture = try makePeerFixture(for: harness)
+        fixture.onOffer = { [weak fixture] in
+            fixture?.delayListReplies = true
+            fixture?.assets = [.init(handle: "imported", creationDateMs: nil, mediaKind: .photo,
+                width: 1, height: 1, durationMs: nil, fingerprintHex: nil, resources: [], indexState: .pending)]
+        }
+        XCTAssertTrue(harness.coordinator.enter(backup: [month], download: [], complement: [], peer: fixture.connection))
+        let completionMessage = String(localized: "home.execution.log.allTasksComplete")
+        await waitUntil {
+            harness.coordinator.currentLogSnapshot.entries.contains { $0.message == completionMessage }
+        }
+        XCTAssertEqual(harness.coordinator.phase, .completed)
+        XCTAssertEqual(fixture.offeredJobIDs.count, 1)
+
+        await waitUntil(attempts: 1_000) { fixture.listRequests.count >= 2 }
+        XCTAssertNil(fixture.connection.catalog.currentView()?.asset(for: "imported"))
+        await fixture.releaseListReplies()
+        await waitUntil { fixture.connection.catalog.currentView()?.asset(for: "imported") != nil }
+    }
+
+    func testPeerUploadResumesSavedSessionWhileCatalogReplyIsPending() async throws {
+        let month = LibraryMonthKey(year: 2026, month: 11)
+        let harness = try makeHarness(assetMonths: { [month: $0] })
+        let fixture = try makePeerFixture(for: harness, readyOffset: 0)
+        let sessionID = try XCTUnwrap(fixture.connection.transfer.sessionID)
+        XCTAssertTrue(harness.coordinator.enter(backup: [month], download: [], complement: [], peer: fixture.connection))
+        await waitUntil { fixture.sentFrameKinds.contains(.transferChunk) }
+        harness.coordinator.pause()
+        await waitUntil {
+            harness.coordinator.phase == .uploadPaused && harness.coordinator.currentState?.controlState == .idle
+        }
+
+        fixture.delayListReplies = true
+        await fixture.invalidateRemoteLibrary()
+        XCTAssertFalse(fixture.connection.catalog.isCurrent)
+        fixture.readyOffset = nil
+        harness.coordinator.resume()
+        let completionMessage = String(localized: "home.execution.log.allTasksComplete")
+        await waitUntil { harness.coordinator.currentLogSnapshot.entries.contains { $0.message == completionMessage } }
+        XCTAssertEqual(fixture.offeredJobIDs.count, 2)
+        XCTAssertEqual(fixture.offeredJobIDs.first, fixture.offeredJobIDs.last)
+        XCTAssertEqual(fixture.connection.transfer.sessionID, sessionID)
+        XCTAssertEqual(fixture.comparisonRequests, 1)
+    }
+
     func testDownloadMonthReportsLocalIndexFailureInsteadOfCompletingAnEmptyPlan() async throws {
         var queriedMonths: [LibraryMonthKey] = []
         let harness = try makeHarness(remoteOnlyItems: { month in
@@ -254,14 +349,31 @@ final class HomeExecutionCoordinatorLifecycleTests: XCTestCase {
         XCTAssertFalse(flags.isExecuting)
     }
 
-    private func makeHarness(
-        remoteOnlyItems: @escaping (LibraryMonthKey) async throws -> [RemoteAlbumItem] = { _ in [] }
-    ) throws -> (
+    private typealias Harness = (
         coordinator: HomeExecutionCoordinator,
         dependencies: DependencyContainer,
         builder: BlockingLocalHashIndexBuilder,
         directory: URL
-    ) {
+    )
+
+    private func makePeerFixture(for harness: Harness, readyOffset: Int64? = nil) throws -> LibraryConnectionFixture {
+        let fixture = try LibraryConnectionFixture(root: harness.directory.appendingPathComponent("peer"), readyOffset: readyOffset)
+        addTeardownBlock { @MainActor in
+            harness.coordinator.exit()
+            await self.waitUntil { !harness.dependencies.appRuntimeFlags.isExecuting }
+            await fixture.close()
+            try harness.dependencies.databaseManager.dbQueue.close()
+            try FileManager.default.removeItem(at: harness.directory)
+        }
+        harness.builder.release()
+        return fixture
+    }
+
+    private func makeHarness(
+        remoteOnlyItems: @escaping (LibraryMonthKey) async throws -> [RemoteAlbumItem] = { _ in [] },
+        assetMonths: @escaping (Set<String>) async -> [LibraryMonthKey: Set<String>] = { _ in [:] },
+        peerUploadMatches: @escaping ([String], PeerLibraryCatalog.View) async throws -> Set<String> = { _, _ in [] }
+    ) throws -> Harness {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("home-execution-lifecycle-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -275,9 +387,11 @@ final class HomeExecutionCoordinatorLifecycleTests: XCTestCase {
         let dataAccess = HomeExecutionCoordinator.DataAccess(
             localAssetIDs: { _ in ["asset"] },
             localMonthGroupingTimeZone: { .fixedUTC() },
-            remoteOnlyItems: remoteOnlyItems,
+            remoteOnlyItems: { month, _ in try await remoteOnlyItems(month) },
             syncRemoteData: { [] },
-            refreshLocalIndex: { _ in [] }
+            refreshLocalIndex: { _ in [] },
+            peerUploadMatches: peerUploadMatches,
+            assetMonths: assetMonths
         )
         let coordinator = HomeExecutionCoordinator(
             dependencies: dependencies,
@@ -288,13 +402,14 @@ final class HomeExecutionCoordinatorLifecycleTests: XCTestCase {
     }
 
     private func waitUntil(
-        attempts: Int = 500,
+        attempts: Int = 500, file: StaticString = #filePath, line: UInt = #line,
         _ condition: () -> Bool
     ) async {
         for _ in 0..<attempts {
             if condition() { return }
             try? await Task.sleep(for: .milliseconds(2))
         }
+        XCTAssertTrue(condition(), "Timed out waiting for execution state", file: file, line: line)
     }
 
     private func assertExecutionClaimIsHeld(

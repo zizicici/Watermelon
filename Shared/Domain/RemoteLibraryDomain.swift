@@ -465,6 +465,23 @@ struct RemoteLibrarySnapshotState: Sendable {
     // reader reject a snapshot that was reset to a different profile than the one it was built for.
     let profileKey: String?
     var isAuthoritative: Bool = true
+    var monthSummaries: [RemoteLibraryMonthSummary]? = nil
+}
+
+struct RemoteLibraryMonthSnapshot: Sendable {
+    let profileKey: String?
+    let isAuthoritative: Bool
+    let delta: RemoteLibraryMonthDelta?
+}
+
+struct RemoteLibraryMonthSummary: Sendable {
+    let month: LibraryMonthKey
+    let assetCount: Int
+    let photoCount: Int
+    let videoCount: Int
+    let totalSizeBytes: Int64?
+    let fingerprints: Set<Data>
+    var uniqueAssetCount: Int? = nil
 }
 
 enum RepoUpgradePhase: Hashable, Sendable {

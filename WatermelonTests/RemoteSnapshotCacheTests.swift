@@ -156,8 +156,8 @@ final class RemoteSnapshotCacheTests: XCTestCase {
         XCTAssertEqual(cache.current().assetResourceLinks.count, 2)
 
         cache.removeMonth(deltas[0].month)
-        XCTAssertNil(cache.monthRawData(for: deltas[0].month))
-        let retained = try XCTUnwrap(cache.monthRawData(for: deltas[1].month))
+        XCTAssertNil(cache.monthSnapshot(for: deltas[0].month).delta)
+        let retained = try XCTUnwrap(cache.monthSnapshot(for: deltas[1].month).delta)
         XCTAssertEqual(retained.resources, deltas[1].resources)
         XCTAssertEqual(retained.assets, deltas[1].assets)
         XCTAssertEqual(retained.assetResourceLinks, deltas[1].assetResourceLinks)

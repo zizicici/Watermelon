@@ -35,9 +35,12 @@ final class PhotoLibraryService: @unchecked Sendable {
         private var cancellationRequested = false
         private var writeStarted = false
         private var writeCompleted = false
+        private let waitForWriteCompletionOnCancellation: Bool
         private let cleanupCancelledWrite: @Sendable () -> Void
 
-        init(cleanupCancelledWrite: @escaping @Sendable () -> Void) {
+        init(waitForWriteCompletionOnCancellation: Bool = false,
+             cleanupCancelledWrite: @escaping @Sendable () -> Void) {
+            self.waitForWriteCompletionOnCancellation = waitForWriteCompletionOnCancellation
             self.cleanupCancelledWrite = cleanupCancelledWrite
         }
 
@@ -98,6 +101,7 @@ final class PhotoLibraryService: @unchecked Sendable {
             let captured: CheckedContinuation<Void, Error>? = lock.withLock {
                 guard !cancellationRequested, !writeCompleted else { return nil }
                 cancellationRequested = true
+                guard !waitForWriteCompletionOnCancellation || !writeStarted else { return nil }
                 guard !continuationResolved else { return nil }
                 continuationResolved = true
                 let captured = continuation
@@ -410,6 +414,7 @@ final class PhotoLibraryService: @unchecked Sendable {
         _ resource: PHAssetResource,
         cancellationController: BackupCancellationController? = nil,
         allowNetworkAccess: Bool = true,
+        waitForWriteCompletionOnCancellation: Bool = false,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> URL {
         try cancellationController?.throwIfCancelled()
@@ -425,7 +430,7 @@ final class PhotoLibraryService: @unchecked Sendable {
         options.progressHandler = onProgress
 
         let resourceManager = self.resourceManager
-        let state = ExportRequestState {
+        let state = ExportRequestState(waitForWriteCompletionOnCancellation: waitForWriteCompletionOnCancellation) {
             try? FileManager.default.removeItem(at: url)
         }
         let cancellationHandlerID = cancellationController?.addCancellationHandler {
@@ -485,12 +490,14 @@ final class PhotoLibraryService: @unchecked Sendable {
         _ resource: PHAssetResource,
         cancellationController: BackupCancellationController? = nil,
         allowNetworkAccess: Bool = true,
+        waitForWriteCompletionOnCancellation: Bool = false,
         onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> ExportedResourceFile {
         let url = try await exportResourceToTempFile(
             resource,
             cancellationController: cancellationController,
             allowNetworkAccess: allowNetworkAccess,
+            waitForWriteCompletionOnCancellation: waitForWriteCompletionOnCancellation,
             onProgress: { fraction in onProgress?(fraction * 0.5) }
         )
 

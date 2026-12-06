@@ -60,6 +60,8 @@ enum StorageProfileIcon {
             return .Material.Blue._500
         case .googleDrive:
             return .Material.Green._500
+        case .iosDevice:
+            return .Material.Teal._500
         }
     }
 }

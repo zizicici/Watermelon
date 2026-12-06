@@ -203,10 +203,13 @@ final class RestorePhotoKitIntegrationTests: XCTestCase {
         }
         let delta = RemoteLibraryMonthDelta(month: month, resources: remoteResources, assets: [remoteAsset], assetResourceLinks: links)
         let worker = HomeDataProcessingWorker(photoLibraryService: PhotoLibraryService(), contentHashIndexRepository: restartedRepository,
-            remoteMonthSnapshot: { $0 == month ? delta : nil })
+            remoteMonthSnapshot: {
+                .init(profileKey: destinationKey, isAuthoritative: true, delta: $0 == month ? delta : nil)
+            })
         _ = await worker.reloadLocalIndex(scope: .device(.all))
         _ = await worker.syncRemoteSnapshot(state: .init(revision: 1, isFullSnapshot: true, monthDeltas: [delta], profileKey: destinationKey), hasActiveConnection: true)
-        let remaining = try await worker.remoteOnlyItems(for: month, expectedScope: .device(.all))
+        let remaining = try await worker.remoteOnlyItems(for: month, expectedScope: .device(.all),
+            query: .init(profileKey: destinationKey))
         XCTAssertEqual(remaining.count, complete ? 0 : 1, fixture.id)
         let remoteCache = RemoteLibrarySnapshotCache()
         remoteCache.setProfileKey(destinationKey)

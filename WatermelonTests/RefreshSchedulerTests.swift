@@ -66,6 +66,7 @@ final class RefreshSchedulerTests: XCTestCase {
                 recorder.syncRemoteCount += 1
                 recorder.midSyncHook()
                 await recorder.midSyncAsyncHook()
+                return .init()
             },
             onIterationComplete: { work, sc, ac, months in
                 recorder.presentationCount += 1

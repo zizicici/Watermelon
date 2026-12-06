@@ -59,6 +59,40 @@ final class DatabaseStorageTests: XCTestCase {
         XCTAssertEqual(ids, ["persisted"])
     }
 
+    func testFingerprintLookupMigrationPreservesCandidatesAndAvoidsTableScan() throws {
+        let url = try temporaryDirectory().appendingPathComponent("index.sqlite")
+        let fingerprint = Data(repeating: 7, count: 32)
+        try autoreleasepool {
+            let database = try DatabaseManager(databaseURL: url)
+            try database.write { db in
+                for (id, date) in [("older", 10.0), ("newer", 20.0)] {
+                    try db.execute(sql: "INSERT INTO local_assets (assetLocalIdentifier, assetFingerprint, updatedAt) VALUES (?, ?, ?)",
+                        arguments: [id, fingerprint, Date(timeIntervalSince1970: date)])
+                }
+                try db.execute(sql: "INSERT INTO local_assets (assetLocalIdentifier, updatedAt) VALUES (?, ?)",
+                    arguments: ["pending", Date()])
+                try db.execute(sql: "DROP INDEX idx_local_assets_fingerprint_lookup")
+                try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'v8_local_asset_fingerprint_lookup'")
+            }
+        }
+        let database = try DatabaseManager(databaseURL: url)
+        let repository = ContentHashIndexRepository(databaseManager: database)
+        let matches = try repository.fetchAssetIDsByFingerprints([fingerprint])
+        XCTAssertEqual(matches[fingerprint], ["newer", "older"])
+        let missing = try repository.fetchAssetIDsByFingerprints([Data(repeating: 8, count: 32)])
+        XCTAssertTrue(missing.isEmpty)
+        try database.read { db in
+            XCTAssertEqual(try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM local_assets"), 3)
+            let plan = try Row.fetchAll(db, sql: """
+                EXPLAIN QUERY PLAN
+                SELECT assetLocalIdentifier, assetFingerprint FROM local_assets
+                WHERE assetFingerprint IN (?) ORDER BY updatedAt DESC
+                """, arguments: [fingerprint]).map { $0["detail"] as String }.joined(separator: "\n")
+            XCTAssertTrue(plan.contains("SEARCH local_assets USING COVERING INDEX"), plan)
+            XCTAssertFalse(plan.contains("SCAN local_assets"), plan)
+        }
+    }
+
     @MainActor
     func testUIObserverCoalescesCommitsWithoutLosingIdentifiers() async throws {
         let database = try DatabaseManager(databaseURL: temporaryDirectory().appendingPathComponent("index.sqlite"))

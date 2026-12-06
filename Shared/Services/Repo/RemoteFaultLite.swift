@@ -401,6 +401,56 @@ nonisolated enum RemoteFaultLite {
         return .terminal
     }
 
+    static func isRepositoryUnavailable(_ error: Error) -> Bool {
+        errorChain(error).contains { node in
+            let ns = node as NSError
+            if OneDriveErrorClassifier.isContentDownloadError(ns) { return false }
+            if let storage = node as? RemoteStorageClientError {
+                switch storage {
+                case .notConnected, .connectionTimedOut, .externalStorageUnavailable:
+                    return true
+                default: break
+                }
+            }
+            if let repo = node as? LiteRepoError {
+                switch repo {
+                case .repoDamaged, .repoUnsupported, .repoMaintenanceUnavailable,
+                     .leaseConfidenceLost, .ownershipLost:
+                    return true
+                default: break
+                }
+            }
+            if case .reauthenticationRequired? = node as? OneDriveAuthenticationError { return true }
+            if case .reauthenticationRequired? = node as? DropboxAuthenticationError { return true }
+            if case .reauthenticationRequired? = node as? GoogleDriveAuthenticationError { return true }
+            if SMBErrorClassifier.isRepositoryUnavailable(node) || SFTPErrorClassifier.isRepositoryUnavailable(node) { return true }
+            switch ns.domain {
+            case NSURLErrorDomain:
+                return repositoryUnavailableURLCodes.contains(ns.code)
+            case NSPOSIXErrorDomain:
+                return repositoryUnavailablePOSIXCodes.contains(ns.code)
+            case OneDriveErrorClassifier.errorDomain, DropboxErrorClassifier.errorDomain, GoogleDriveErrorClassifier.errorDomain:
+                return ns.code == 401
+            case S3ErrorClassifier.errorDomain:
+                let serverCode = ns.userInfo[S3ErrorClassifier.userInfoServerCodeKey] as? String
+                return serverCode == S3ErrorClassifier.S3ErrorCode.noSuchBucket.rawValue ||
+                    serverCode == S3ErrorClassifier.S3ErrorCode.invalidAccessKeyID.rawValue
+            default:
+                return false
+            }
+        }
+    }
+
+    private static let repositoryUnavailableURLCodes: Set<Int> = [
+        NSURLErrorNetworkConnectionLost, NSURLErrorNotConnectedToInternet, NSURLErrorCannotConnectToHost,
+        NSURLErrorCannotFindHost, NSURLErrorDNSLookupFailed
+    ]
+
+    private static let repositoryUnavailablePOSIXCodes: Set<Int> = [
+        Int(ENOTCONN), Int(ECONNRESET), Int(ECONNABORTED), Int(ECONNREFUSED),
+        Int(ENETDOWN), Int(ENETRESET), Int(ENETUNREACH), Int(EHOSTUNREACH)
+    ]
+
     // MARK: - Cancellation
 
     private static func isCancellationNode(_ node: Error) -> Bool {

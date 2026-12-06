@@ -24,7 +24,7 @@ nonisolated final class OneDriveRedirectDelegate: URLSessionStallWatchdog.Delega
         completionHandler(redirected)
     }
 
-    private static func origin(of url: URL?) -> String? {
+    static func origin(of url: URL?) -> String? {
         guard let url else { return nil }
         return "\(url.scheme?.lowercased() ?? "")://\(url.host?.lowercased() ?? ""):\(url.port ?? defaultPort(for: url.scheme))"
     }
@@ -250,17 +250,20 @@ actor OneDriveGraphTransport {
                 clientRequestID: Self.clientRequestID(from: response) ?? clientRequestID,
                 error: nil
             )
+            let isContentDownload = OneDriveRedirectDelegate.origin(of: response.url) != OneDriveRedirectDelegate.origin(of: url)
             if response.statusCode == 401, attempt == 0 {
                 try? FileManager.default.removeItem(at: temporaryURL)
-                cachedToken = nil
-                forceRefresh = true
-                claims = Self.claims(from: response)
+                if !isContentDownload {
+                    cachedToken = nil
+                    forceRefresh = true
+                    claims = Self.claims(from: response)
+                }
                 continue
             }
             guard response.statusCode == 200 else {
                 let errorData = (try? Data(contentsOf: temporaryURL)) ?? Data()
                 try? FileManager.default.removeItem(at: temporaryURL)
-                try await validate(data: errorData, response: response, expected: [200])
+                try await validate(data: errorData, response: response, expected: [200], isContentDownload: isContentDownload)
                 throw URLError(.badServerResponse)
             }
             return temporaryURL
@@ -422,7 +425,7 @@ actor OneDriveGraphTransport {
         return token
     }
 
-    private func validate(data: Data, response: HTTPURLResponse, expected: Set<Int>) async throws {
+    private func validate(data: Data, response: HTTPURLResponse, expected: Set<Int>, isContentDownload: Bool = false) async throws {
         guard !expected.contains(response.statusCode) else { return }
         let retryAfter = OneDriveErrorClassifier.retryAfter(from: response)
         if OneDriveErrorClassifier.isRetryableStatus(response.statusCode), let retryAfter {
@@ -432,7 +435,8 @@ actor OneDriveGraphTransport {
         throw OneDriveErrorClassifier.makeServiceError(
             statusCode: response.statusCode,
             code: OneDriveJSON.errorCode(from: data),
-            message: OneDriveJSON.errorMessage(from: data)
+            message: OneDriveJSON.errorMessage(from: data),
+            isContentDownload: isContentDownload
         )
     }
 
@@ -577,7 +581,12 @@ actor OneDriveGraphTransport {
                 makeStallError: { _, _, _, _ in URLError(.timedOut) }
             )
         } catch {
-            throw OneDriveErrorClassifier.sanitizedTransportError(error)
+            let failure = error as NSError
+            let failedURL = failure.userInfo[NSURLErrorFailingURLErrorKey] as? URL
+            let isOffline = failure.domain == NSURLErrorDomain && failure.code == NSURLErrorNotConnectedToInternet
+            let isContentDownload = !isOffline &&
+                OneDriveRedirectDelegate.origin(of: failedURL) != OneDriveRedirectDelegate.origin(of: request.url)
+            throw OneDriveErrorClassifier.sanitizedTransportError(error, isContentDownload: isContentDownload)
         }
     }
 

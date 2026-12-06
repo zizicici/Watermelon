@@ -95,6 +95,8 @@
 6. `reloadRemoteIndex` 在 task-local 的 `RepoFailureDiagnostics`（`Shared/Services/Repo/`）作用域内执行；失败时把错误与诊断快照包成 `StorageConnectionFailure`，由 `ConnectionFailurePresentation` / `ConnectionFailureDetailsViewController`（`Watermelon/UI/Common/`）生成弹窗说明和可复制的错误详情
 7. App 在前台且执行、维护已结束时，核对当前节点的后台备份标记及远端待核对状态；成功刷新后若期间又有变化则继续追赶，失败等待下次激活或变更。已加载的页面在 App 前台期间持续消费数据，不依赖页面是否显示。
 
+等待凭证以内部连接意图保存目标与一次性标识，取消、切换或断开使旧回调失效；提交时复核目标仍有效并重新获取连接门禁。此时保留真实连接及浏览会话，意图变化只刷新交互状态。Peer 接入、替换与最终接管共用门禁，避让等待凭证及 BrowserLink 扫码、握手。
+
 ### `HomeIncrementalDataManager`
 
 数据管线门面，把重活分给两位协作者：
@@ -105,7 +107,7 @@
 对外提供：
 
 1. `monthRow / allMonthRows / localAssetIDs / remoteOnlyItems / matchedCount`
-2. `remoteOnlyItems(for:)` 已改为 `async`：单次处理队列 hop 内同时抓远端原始 delta（经 `BackupCoordinator.remoteMonthRawData(for:)`）、用 `HomeAlbumMatching.buildRemoteItems` 构建 `RemoteAlbumItem`、并 snapshot 本月本地 fingerprint 集合，queue 外只做差集过滤 + 创建时间升序排序，全程不再走 `PHAsset` / `local_asset_resources` fetch
+2. `remoteOnlyItems(for:query:)` 在同一次处理队列调用内读取指定存储目标的月份快照，构建 `RemoteAlbumItem` 并捕获本地 fingerprint 集合。队列外做差集过滤和创建时间排序。
 3. 注册为 `PHPhotoLibraryChangeObserver`；App 进入后台时只记录 Photos 失效，回到前台或操作读取时通过同一重建入口追赶。过期 Home seed 不提供给 Browser，由 Browser 自行读取当前资料库。
 4. `RemoteLibrarySnapshotState` 增量写入 `HomeRemoteIndexEngine`；`HomeRefreshScheduler` 单独管理完整重建、增量刷新及执行/维护期间的延后请求。
 
@@ -118,11 +120,38 @@
    - `backedUpCount` 在 `recomputeAggregates` 中按月与 `HomeRemoteIndexEngine` 月级 fingerprint 集对比得出（用 fingerprint 去重，以防多本地指向同一远端）
 2. `HomeRemoteIndexEngine`
    - 消费 `RemoteLibrarySnapshotState`，只保留每月的 fingerprint 集合、`HomeMonthSummary`、当前 `snapshotRevision`
-   - 不再缓存完整的 `remoteItemsByMonth` 或 fingerprint 引用计数；原始月 delta 需要时走 `BackupCoordinator.remoteMonthRawData(for:)` 实时取
+   - 普通存储按需从 `BackupCoordinator.remoteMonthSnapshot(for:)` 读取原始月 delta 及其状态。设备节点的下载计划读取 `PeerLibraryCatalog` 的目录和 handle。
 
 月级 `matchedCount` 直接等同于 `HomeLocalIndexEngine` 的 `backedUpCount`；`remoteOnlyItems(for:)` 是一次 `async` 调用，纯 fingerprint-set 差集派生。
 
 `HomeAlbumMatching.swift` 现已收窄为远端资源构造工具（`buildRemoteItems` + 代表资源选择），不再承担本地/远端合并；旧的 `mergeItems / LocalAlbumItem / HomeAlbumItem / ItemSourceTag` 均已移除。
+
+### Home 与媒体浏览器的数据源
+
+Photos 决定设备图库里当前可见的资产、相册成员和资产修改时间。`ContentHashIndexRepository` 提供已提交的指纹和资源哈希，使用前按 Photos 修改时间校验。文件大小读取对应资产版本的尺寸缓存，缺失时保留未知值。Home 月份聚合和 Browser 的 Home seed 都从这些数据派生，复用 seed 要校验图库范围、权限、分月时区和索引版本。
+
+普通存储的远端资产以已确认的月份 manifest 为准。`RemoteIndexSyncService` 的扫描结果和 `MonthManifestStore` 确认的月份变更进入 `RemoteLibrarySnapshotCache`，后者提供按目标隔离、带 revision 的读取视图。上传 worker 的 `BackupUploadMonthSummary` 来自本次运行的可写 manifest，提供提交前即可显示的照片数、视频数和大小。
+
+iPhone / iPad 节点的远端资产以接收端 Photos 为准。`PeerLibraryLocalService` 根据 Photos 和当前索引提供目录，`PeerLibraryCatalog` 保存带 revision 的接收端目录。目录失效时可以保留最后一份完整目录供展示。目录的 handle 用于定位资产，已校验的 fingerprint 用于匹配。目录里尚未索引的资产也计入远端照片和视频数。供 Home 和 presence 使用的 manifest 形状只是目录投影，设备原片、下载和删除走 peer handle。
+
+| 消费位置 | 应读的数据 |
+| --- | --- |
+| 首页左栏月份与汇总 | `HomeLocalIndexEngine` 派生的月份成员、媒体分类和已知大小。 |
+| 首页右栏月份与汇总 | `HomeRemoteIndexEngine` 的远端月份聚合。普通存储上传时，当前运行的 `BackupUploadMonthSummary` 可以覆盖显示数字和大小，月份上传结束、失败或退出上传阶段后回到远端聚合。设备节点直接展示接收端目录刷新后的数字。 |
+| 月份选择、同步箭头基线 | 使用处理队列同一轮派生的已确认月份行。选择还要检查远端是否就绪。箭头将同一行的本地数、远端数和 `backedUpCount` 配对使用。 |
+| 执行阶段、任务进度和底部状态 | `HomeExecutionSession` 决定任务计划与阶段。箭头可结合本次处理数，设备上传箭头可用会话按传输快照记录的本月发送比例。底部操作栏从 `HomeExecutionState` 读状态文字和控制状态，明细的速度与预计时间从传输统计读取。 |
+| 下载候选、实际资源 | 普通存储用执行目标的月份 manifest 数据和当前本地指纹计算差集，并保留下载前的月份校验与资源哈希校验。设备节点用当前目录的 handle 与本地指纹计算计划，读原片和导出走 peer RPC。 |
+| 浏览器网格、详情与徽标 | 网格和详情共享 `MediaBrowserSession` 已接受的投影。存在性从当前节点的已确认远端快照派生，设备节点的匹配还要保留同一目录版本的按月指纹。 |
+| 上传后确认备份、删除前校验 | 本地核对 Photos 资产和当前字节对应的索引，远端用 `LibraryPresenceIndex` 的实时判定校验节点、源代、revision 和完整性；远端操作按当前 manifest 的存储月份或当前 peer 目录的 handle 寻址。读到未知状态时暂停依赖该判定的操作。 |
+| 缩略图 | 以媒体身份和图片来源决定复用或重载。指纹、资源哈希、设备资产修改时间等参与身份校验。备份徽标和体积可以独立重绘。 |
+
+版本随数据读取一并捕获，连接切换还要验证数据属于当前目标。`HomeRemoteSnapshotRouter` 为浏览器绑定源代，`LibraryPresenceIndex` 用源代与原生 revision 核对投影。普通存储的首页远端变更经 `HomeRefreshScheduler` 按 1 秒合并。设备客户端同样按 1 秒合并自动拉取，提供图库的节点随实际变化发失效通知。显式校验直接读取当前源，利用月级 delta、按 handle 查询与现有版本缓存控制成本。可信的空结果可以清除旧展示，读取失败或待核对的结果应保留为未知。
+
+#### 选择和操作的读取边界
+
+1. 月份、年度和全选读取已确认月份行，确认之后按当前连接和选择重新校验。远端暂时失效时保留同一连接的选中意图，等快照恢复后再裁剪。
+2. 普通存储的确认预扫、体积估算和实际下载查询都绑定目标。缓存同次捕获单月数据、所有者、revision 和确认状态。只有已分类为可继续的校验失败，才可使用同一目标最后确认的月份记录。设备下载按当前目录生成计划。
+3. 设备节点的本地浏览模式从同一目录版本同时读取资产和按月指纹。目录未就绪时对浏览器返回 `.stale`，已有的同作用域投影可继续展示。
 
 ### Home 模块的辅助控制器
 
@@ -165,6 +194,8 @@
 6. 纯下载月份在上传阶段结束后顺序执行
 7. 处理暂停、恢复、停止、连接丢失和失败告警
 
+设备间任务的预检、暂停与被动重连捕获同一种 `PeerControlOperation`（连接、执行租约、控制代），回调经统一入口验证并收尾。撤销控制同时取消旧重连、清理临时控制态；执行租约继续等待实际提交相关工作，整条连接与 RPC 的关闭单独结算。
+
 ### `HomeExecutionSession`
 
 职责：
@@ -173,7 +204,7 @@
 2. 跟踪 `uploadMonths / downloadMonths / syncMonths`
 3. 管理执行阶段 `ExecutionPhase`（`uploading / uploadPaused / downloading / downloadPaused / completed / failed(message)`）
 4. 汇总 `assetCountByMonth / processedCountByMonth`
-5. 维护上传阶段 remote sync 节流时间
+5. 记录设备上传的月份发送比例
 
 ### 媒体浏览器缓存层（`Home/MediaBrowser/`）
 
@@ -240,7 +271,7 @@
 3. `RemoteIndexSyncService`（位于 `Shared/Services/Backup/`）
 4. `RepoFormatRouter` / 泛型 `LiteRepoTransitionEngine`（唯一仓库状态机）以及互不引用的 `RemoteLiteRepoGateway` / `LocalVolumeRepoGateway`
 
-并对外暴露便捷接口：`reloadRemoteIndex(...)`、`remoteMonthRawData(for:)`、`currentRemoteSnapshotState(since:)`。
+并对外提供 `reloadRemoteIndex(...)`、`remoteMonthSnapshot(for:)` 和 `currentRemoteSnapshotState(since:)`。
 
 ### `BackupRunPreparationService`（`BackupRunPreparation.swift`）
 

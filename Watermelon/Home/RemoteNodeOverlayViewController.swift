@@ -2,11 +2,9 @@ import SnapKit
 import UIKit
 
 private enum RemoteNodeOverlayStyle {
-    static let buttonColor = UIColor.materialPrimary(light: .Material.Green._600, dark: .Material.Green._200)
-
     static func plainButtonConfiguration(title: String, systemImageName: String? = nil) -> UIButton.Configuration {
         var configuration = UIButton.Configuration.plain()
-        configuration.baseForegroundColor = buttonColor
+        configuration.baseForegroundColor = .appTint
         configuration.title = title
         if let systemImageName {
             configuration.image = UIImage(systemName: systemImageName)
@@ -23,7 +21,7 @@ final class RemoteNodeOverlayViewController: UIViewController {
     enum Mode {
         case emptySetup
         case profileSelection
-        case progress(message: String, showsDisconnect: Bool)
+        case progress(message: String, showsDisconnect: Bool, isLoading: Bool = true)
     }
 
     private let progressStack = UIStackView()
@@ -47,6 +45,8 @@ final class RemoteNodeOverlayViewController: UIViewController {
     private var interactionEnabled = true
 
     var onProfileSelected: ((ServerProfileRecord) -> Void)?
+    var nearbyAvailable = false
+    var unaddedNearby: (() -> [PeerDiscoveredDevice])?
     var onCreateDestinationSelected: ((NewStorageDestination) -> Void)?
     var onDisconnect: (() -> Void)?
 
@@ -71,16 +71,19 @@ final class RemoteNodeOverlayViewController: UIViewController {
         })
 
         switch mode {
-        case .progress(let message, let showsDisconnect):
+        case .progress(let message, let showsDisconnect, let isLoading):
+            view.backgroundColor = .appBackground
             progressLabel.text = message
             progressStack.isHidden = false
-            progressSpinner.startAnimating()
+            if isLoading { progressSpinner.startAnimating() }
+            else { progressSpinner.stopAnimating() }
             disconnectButton.isHidden = !showsDisconnect
             disconnectButton.isEnabled = isInteractionEnabled
             disconnectButton.alpha = isInteractionEnabled ? 1.0 : 0.45
             emptySetupStack.isHidden = true
             profileSelectionStack.isHidden = true
         case .emptySetup:
+            view.backgroundColor = .appBackground
             progressSpinner.stopAnimating()
             progressStack.isHidden = true
             disconnectButton.isHidden = true
@@ -88,6 +91,7 @@ final class RemoteNodeOverlayViewController: UIViewController {
             profileSelectionStack.isHidden = true
             updateButtons(emptySetupButtons, isEnabled: isInteractionEnabled)
         case .profileSelection:
+            view.backgroundColor = .appBackground
             progressSpinner.stopAnimating()
             progressStack.isHidden = true
             disconnectButton.isHidden = true
@@ -236,25 +240,12 @@ final class RemoteNodeOverlayViewController: UIViewController {
     }
 
     private func makeAddNodeMenu() -> UIMenu {
-        UIMenu(children: StorageType.nodeTypeDisplayOrder.map { makeAddNodeElement(for: $0) })
+        let children = StorageType.nodeTypeDisplayOrder.map { makeAddNodeElement(for: $0) }
+        return UIMenu(children: children)
     }
 
     private func makeAddNodeElement(for type: StorageType) -> UIMenuElement {
-        if type == .smb {
-            return makeSMBNodeMenu()
-        }
-
-        let destination: NewStorageDestination = switch type {
-        case .externalVolume: .externalVolume
-        case .webdav: .webdav
-        case .s3: .s3
-        case .sftp: .sftp
-        case .onedrive: .onedrive
-        case .dropbox: .dropbox
-        case .googleDrive: .googleDrive
-        case .smb: preconditionFailure()
-        }
-        return UIAction(title: type.sectionHeaderText, image: StorageNodeIcon.image(for: type)) { [weak self] _ in
+        HomeMenuFactory.makeAddStorageElement(for: type, nearbyAvailable: nearbyAvailable, unaddedNearby: unaddedNearby) { [weak self] destination in
             self?.onCreateDestinationSelected?(destination)
         }
     }
@@ -286,21 +277,6 @@ final class RemoteNodeOverlayViewController: UIViewController {
             .filter { $0 != .externalVolume && $0 != .onedrive && $0 != .dropbox }
             .map { makeAddNodeElement(for: $0) }
         return UIMenu(children: elements)
-    }
-
-    private func makeSMBNodeMenu() -> UIMenu {
-        UIMenu(
-            title: "SMB",
-            image: UIImage(systemName: StorageType.smb.symbolName),
-            children: [
-                UIAction(title: String(localized: "home.menu.smbManual")) { [weak self] _ in
-                    self?.onCreateDestinationSelected?(.smb)
-                },
-                UIAction(title: String(localized: "home.menu.smbDiscovery"), image: UIImage(systemName: "bonjour")) { [weak self] _ in
-                    self?.onCreateDestinationSelected?(.smbDiscovery)
-                }
-            ]
-        )
     }
 
     @objc private func disconnectTapped() {

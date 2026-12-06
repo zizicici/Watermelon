@@ -44,7 +44,7 @@ final class PiPExecutionBridge {
             case .setPaused(let paused):
                 pip.setPaused(paused)
             case .complete:
-                pip.taskDidComplete()
+                pip.taskDidComplete(playChime: coordinator.playsCompletionChime)
             case .fail:
                 pip.taskDidFail()
             case .cancel:

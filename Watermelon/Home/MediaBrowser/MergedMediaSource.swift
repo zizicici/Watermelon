@@ -9,9 +9,9 @@ final class MergedMediaSource: MediaBrowserSource, @unchecked Sendable {
     let mode: MediaBrowserMode = .merged
 
     private let localSource: LocalMediaSource
-    private let remoteSource: RemoteMediaSource
+    private let remoteSource: any RemoteLibraryMediaSource
 
-    init(localSource: LocalMediaSource, remoteSource: RemoteMediaSource) {
+    init(localSource: LocalMediaSource, remoteSource: any RemoteLibraryMediaSource) {
         self.localSource = localSource
         self.remoteSource = remoteSource
     }
@@ -22,8 +22,8 @@ final class MergedMediaSource: MediaBrowserSource, @unchecked Sendable {
 
     func load(includeFileSizes: Bool) async -> MediaBrowserLoadResult {
         let childrenStartedAt = CFAbsoluteTimeGetCurrent()
-        let projection: RemoteBrowserProjection
-        switch await remoteSource.prepareProjection() {
+        let projection: PreparedRemoteMediaContent
+        switch await remoteSource.prepareForMerge() {
         case .ready(let prepared):
             projection = prepared
         case .stale:
@@ -31,9 +31,11 @@ final class MergedMediaSource: MediaBrowserSource, @unchecked Sendable {
         case .cancelled:
             return .cancelled
         }
-        async let remote = remoteSource.load(projection: projection)
+        async let remote = projection.load()
         async let local = localSource.loadLocalProjection(
-            excludingBackedUpFingerprints: projection.backedUpFingerprints,
+            preparePresence: projection.fingerprintsByMonth != nil,
+            excludingBackedUpFingerprints: projection.fingerprints,
+            excludingBackedUpFingerprintsByMonth: projection.fingerprintsByMonth,
             monthGroupingTimeZone: projection.monthGroupingTimeZone,
             includeFileSizes: includeFileSizes
         )
@@ -64,7 +66,9 @@ final class MergedMediaSource: MediaBrowserSource, @unchecked Sendable {
             startedAt: childrenStartedAt,
             details: "localOnly=\(localCount) remote=\(remoteCount) output=\(sections.reduce(0) { $0 + $1.items.count }) monthCalcs=0 childrenMs=\(String(format: "%.1f", childrenMs)) mergeMs=\(String(format: "%.1f", mergeMs))"
         )
-        return .loaded(MediaBrowserContent(sections: sections, localFingerprintAliases: localContent.localFingerprintAliases))
+        return .loaded(MediaBrowserContent(sections: sections, localFingerprintAliases: localContent.localFingerprintAliases,
+            localFingerprintAliasMonths: localContent.localFingerprintAliasMonths,
+            isCurrent: remoteContent.isCurrent))
     }
 
     static func mergePrepared(
@@ -164,17 +168,23 @@ final class MergedMediaSource: MediaBrowserSource, @unchecked Sendable {
     }
 
     func photoImage(for item: MediaBrowserItem) async -> UIImage? {
-        if let r = await fullSizeRoute(item).photoImage(for: item) { return r }
+        let source = await fullSizeRoute(item)
+        guard !Task.isCancelled else { return nil }
+        if let r = await source.photoImage(for: item) { return r }
         return canRemoteFallback(item) ? await remoteSource.photoImage(for: item) : nil
     }
 
     func video(for item: MediaBrowserItem) async -> MaterializedVideo? {
-        if let r = await fullSizeRoute(item).video(for: item) { return r }
+        let source = await fullSizeRoute(item)
+        guard !Task.isCancelled else { return nil }
+        if let r = await source.video(for: item) { return r }
         return canRemoteFallback(item) ? await remoteSource.video(for: item) : nil
     }
 
     func livePhoto(for item: MediaBrowserItem, targetSize: CGSize) async -> PHLivePhoto? {
-        if let r = await fullSizeRoute(item).livePhoto(for: item, targetSize: targetSize) { return r }
+        let source = await fullSizeRoute(item)
+        guard !Task.isCancelled else { return nil }
+        if let r = await source.livePhoto(for: item, targetSize: targetSize) { return r }
         return canRemoteFallback(item) ? await remoteSource.livePhoto(for: item, targetSize: targetSize) : nil
     }
 
@@ -186,7 +196,9 @@ final class MergedMediaSource: MediaBrowserSource, @unchecked Sendable {
     }
 
     func shareItems(for item: MediaBrowserItem) async -> [Any] {
-        let items = await fullSizeRoute(item).shareItems(for: item)
+        let source = await fullSizeRoute(item)
+        guard !Task.isCancelled else { return [] }
+        let items = await source.shareItems(for: item)
         if !items.isEmpty { return items }
         // The local route produced nothing (stale PHAsset handle) — fall back to the remote copy so a `.both`
         // item whose device original was deleted still shares, matching the display materializers.
@@ -194,7 +206,8 @@ final class MergedMediaSource: MediaBrowserSource, @unchecked Sendable {
     }
 
     func metadata(for item: MediaBrowserItem) async -> MediaMetadataDocument? {
-        let primarySource = fullSizeRoute(item)
+        let primarySource = await fullSizeRoute(item)
+        guard !Task.isCancelled else { return nil }
         let primaryDocument = await primarySource.metadata(for: item)
         if primarySource === remoteSource || primaryDocument?.isSummaryOnly == false {
             return primaryDocument
@@ -222,7 +235,8 @@ final class MergedMediaSource: MediaBrowserSource, @unchecked Sendable {
     // Full-size/share routing for a remote-backed item re-proves the handle at use time: the local source
     // materializes the item's own handle, so a Photos edit after load (handle now stale) must route through
     // the remote source instead — which re-resolves a current twin or serves the backup's bytes.
-    private func fullSizeRoute(_ item: MediaBrowserItem) -> MediaBrowserSource {
+    @concurrent private func fullSizeRoute(_ item: MediaBrowserItem) async -> MediaBrowserSource {
+        guard !Task.isCancelled else { return remoteSource }
         guard item.localIdentifier != nil else { return remoteSource }
         guard item.presence != .localOnly, item.fingerprint != nil else { return localSource }
         return remoteSource.currentLocalHandle(for: item) == item.localIdentifier ? localSource : remoteSource

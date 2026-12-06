@@ -1,5 +1,43 @@
 import Foundation
 
+struct LibraryRemoteSnapshotSource: Sendable {
+    struct Version: Hashable, Sendable {
+        var sourceGeneration: UUID? = nil
+        let revision: UInt64
+    }
+
+    struct Capture: Sendable {
+        let state: RemoteLibrarySnapshotState
+        var sourceGeneration: UUID? = nil
+        var peerMonthPresence: PeerLibraryCatalog.MonthPresence? = nil
+        var isAvailableForProjection = true
+
+        var version: Version { .init(sourceGeneration: sourceGeneration, revision: state.revision) }
+    }
+
+    let snapshot: @Sendable () -> Capture
+    let version: @Sendable () -> Version
+    let contains: @Sendable (Data) -> (contains: Bool, profileKey: String?)
+    let changes: ChangeSignal<Void>
+
+    init(snapshot: @escaping @Sendable () -> Capture,
+         version: @escaping @Sendable () -> Version,
+         contains: @escaping @Sendable (Data) -> (contains: Bool, profileKey: String?),
+         changes: ChangeSignal<Void>) {
+        self.snapshot = snapshot
+        self.version = version
+        self.contains = contains
+        self.changes = changes
+    }
+
+    init(coordinator: BackupCoordinator) {
+        snapshot = { .init(state: coordinator.currentRemoteSnapshotState(since: nil)) }
+        version = { .init(revision: coordinator.currentSnapshotRevision()) }
+        contains = { coordinator.snapshotContainsAssetFingerprint($0) }
+        changes = coordinator.remoteSnapshotChanges
+    }
+}
+
 struct LibraryLocalPresenceInput: Sendable {
     let localIDByFingerprint: [Data: String]
     let databaseMs: Double
@@ -9,21 +47,24 @@ struct LibraryLocalPresenceInput: Sendable {
 
 struct LibraryRemotePresenceInput: Sendable {
     let state: RemoteLibrarySnapshotState
+    let version: LibraryRemoteSnapshotSource.Version
     let monthCount: Int
     let isAuthoritative: Bool
     let snapshotMs: Double
+    var peerMonthPresence: PeerLibraryCatalog.MonthPresence? = nil
 }
 
 final class LibraryPresenceInputLoader: @unchecked Sendable {
     private let hashIndexRepository: ContentHashIndexRepository
-    private let coordinator: BackupCoordinator
+    private let source: LibraryRemoteSnapshotSource
 
     init(
         hashIndexRepository: ContentHashIndexRepository,
-        coordinator: BackupCoordinator
+        coordinator: BackupCoordinator,
+        remoteSource: LibraryRemoteSnapshotSource? = nil
     ) {
         self.hashIndexRepository = hashIndexRepository
-        self.coordinator = coordinator
+        self.source = remoteSource ?? LibraryRemoteSnapshotSource(coordinator: coordinator)
     }
 
     func loadLocal(homeSeed: HomeBrowserLocalSeed?, profileKey: String? = nil) async -> LibraryLocalPresenceInput? {
@@ -43,17 +84,18 @@ final class LibraryPresenceInputLoader: @unchecked Sendable {
     }
 
     func loadRemote(profileKey: String?) async -> LibraryRemotePresenceInput? {
-        let coordinator = coordinator
+        let source = source
         return await withCancellableDetachedValue(priority: .userInitiated) {
             let startedAt = CFAbsoluteTimeGetCurrent()
             guard profileKey != nil else {
                 return Self.disconnectedRemoteInput(
-                    revision: coordinator.currentSnapshotRevision(),
+                    version: source.version(),
                     snapshotMs: (CFAbsoluteTimeGetCurrent() - startedAt) * 1_000
                 )
             }
-            let captured = coordinator.currentRemoteSnapshotState(since: nil)
-            guard !Task.isCancelled else { return nil }
+            let capture = source.snapshot()
+            let captured = capture.state
+            guard !Task.isCancelled, capture.isAvailableForProjection else { return nil }
             let owned = RemoteSnapshotOwnership.matches(
                 ownerProfileKey: captured.profileKey,
                 expectedProfileKey: profileKey
@@ -68,24 +110,27 @@ final class LibraryPresenceInputLoader: @unchecked Sendable {
                 )
             return LibraryRemotePresenceInput(
                 state: state,
-                monthCount: captured.monthDeltas.count,
+                version: capture.version,
+                monthCount: capture.peerMonthPresence?.fingerprintsByMonth.count ?? captured.monthDeltas.count,
                 isAuthoritative: owned && captured.isAuthoritative,
-                snapshotMs: (CFAbsoluteTimeGetCurrent() - startedAt) * 1_000
+                snapshotMs: (CFAbsoluteTimeGetCurrent() - startedAt) * 1_000,
+                peerMonthPresence: owned ? capture.peerMonthPresence : nil
             )
         }
     }
 
     static func disconnectedRemoteInput(
-        revision: UInt64,
+        version: LibraryRemoteSnapshotSource.Version,
         snapshotMs: Double = 0
     ) -> LibraryRemotePresenceInput {
         LibraryRemotePresenceInput(
             state: RemoteLibrarySnapshotState(
-                revision: revision,
+                revision: version.revision,
                 isFullSnapshot: true,
                 monthDeltas: [],
                 profileKey: nil
             ),
+            version: version,
             monthCount: 0,
             isAuthoritative: true,
             snapshotMs: snapshotMs

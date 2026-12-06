@@ -11,5 +11,10 @@
 	<array>
 		<string>applinks:link.watermelonbackup.com</string>
 	</array>
+	<key>com.apple.developer.wifi-aware</key>
+	<array>
+		<string>Publish</string>
+		<string>Subscribe</string>
+	</array>
 </dict>
 </plist>

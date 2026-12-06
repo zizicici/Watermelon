@@ -3,7 +3,7 @@ import Foundation
 /// Stays true from `enter()` until `exit()` — not until `phase == .completed/.failed`.
 /// Non-MainActor so `DependencyContainer` stays instantiable from background tasks.
 final class AppRuntimeFlags: @unchecked Sendable {
-    struct ExecutionClaim: Sendable {
+    struct ExecutionClaim: Sendable, Equatable {
         fileprivate let token: UUID
     }
 

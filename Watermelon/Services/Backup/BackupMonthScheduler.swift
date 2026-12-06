@@ -80,6 +80,8 @@ enum BackupMonthScheduler {
             protocolDefault = 2
         } else {
             switch profile.resolvedStorageType {
+            case .iosDevice:
+                protocolDefault = 1
             case .smb:
                 protocolDefault = 2
             case .webdav:
@@ -112,6 +114,8 @@ enum BackupMonthScheduler {
     ) -> Int {
         if profile.isBrowserLinkProfile { return max(1, workerCount) }
         switch profile.resolvedStorageType {
+        case .iosDevice:
+            return 1
         case .smb, .webdav, .s3, .sftp, .onedrive, .dropbox, .googleDrive:
             if override != nil {
                 return max(1, workerCount)

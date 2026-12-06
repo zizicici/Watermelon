@@ -4,6 +4,42 @@ import XCTest
 // The single presence derivation every source, the viewer, and upload success now share. (The index's
 // refresh/profile-gating touches a real hash index + snapshot and is manually regressed.)
 final class LibraryPresenceIndexTests: XCTestCase {
+    @MainActor
+    func testPeerPresenceKeepsIncompleteLivePhotoOutOfCompleteBackups() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let database = try DatabaseManager(databaseURL: directory.appendingPathComponent("test.sqlite"))
+        let dependencies = DependencyContainer(databaseManager: database, startProfileReachability: false,
+            reconcileOneDriveAccounts: false)
+        let catalog = PeerLibraryCatalog(peerID: String(repeating: "a", count: 64))
+        func asset(_ id: String, kind: PeerLibraryProtocol.MediaKind, bytes: Data) throws -> PeerLibraryProtocol.Asset {
+            let hash = PeerTransferProtocol.digest(bytes)
+            let fingerprint = BackupAssetResourcePlanner.assetFingerprint(resourceRoleSlotHashes: [
+                (ResourceTypeCode.photo, 0, try XCTUnwrap(PeerTransferProtocol.decodeHash(hash)))
+            ])
+            return .init(handle: id, creationDateMs: 1_767_225_600_000, mediaKind: kind, width: 1, height: 1,
+                durationMs: nil, fingerprintHex: fingerprint.hexString,
+                resources: [.init(role: ResourceTypeCode.photo, slot: 0, originalName: "photo.jpg",
+                    size: Int64(bytes.count), hashHex: hash)], indexState: .ready)
+        }
+        let photo = try asset("photo", kind: .photo, bytes: Data([1]))
+        let incomplete = try asset("live", kind: .livePhoto, bytes: Data([2]))
+        let completeFingerprint = try XCTUnwrap(PeerLibraryCatalog.digest(photo.fingerprintHex))
+        let incompleteFingerprint = try XCTUnwrap(PeerLibraryCatalog.digest(incomplete.fingerprintHex))
+        let view = try await catalog.prepareView(revision: "test", assets: [photo, incomplete], timeZone: .fixedUTC())
+        catalog.replace(with: view, isCurrent: true)
+        let index = LibraryPresenceIndex(hashIndexRepository: dependencies.hashIndexRepository,
+            coordinator: dependencies.backupCoordinator, profileKey: { catalog.owner }, remoteSource: catalog.source)
+        let refreshed = await index.refresh(notifyOnCommit: false)
+        XCTAssertTrue(refreshed)
+        XCTAssertTrue(catalog.source.snapshot().state.monthDeltas.isEmpty)
+        XCTAssertEqual(index.backupPresenceVerdicts([completeFingerprint, incompleteFingerprint]),
+            [completeFingerprint: .complete, incompleteFingerprint: .incomplete])
+        catalog.invalidate()
+        XCTAssertEqual(index.backupPresenceVerdict(completeFingerprint), .unknown)
+    }
+
     private actor RefreshInvocationCounter {
         private(set) var count = 0
         private(set) var cancellationCount = 0
@@ -28,7 +64,7 @@ final class LibraryPresenceIndexTests: XCTestCase {
             localGeneration: 1,
             remoteGeneration: 1,
             profileKey: "A",
-            remoteRevision: 1
+            remoteVersion: .init(revision: 1)
         )
 
         async let first = singleFlight.run(key: key, notifyOnCommit: false) {
@@ -53,13 +89,13 @@ final class LibraryPresenceIndexTests: XCTestCase {
             localGeneration: 1,
             remoteGeneration: 1,
             profileKey: "A",
-            remoteRevision: 1
+            remoteVersion: .init(revision: 1)
         )
         let current = PresenceRefreshSingleFlight.Key(
             localGeneration: 2,
             remoteGeneration: 1,
             profileKey: "A",
-            remoteRevision: 1
+            remoteVersion: .init(revision: 1)
         )
 
         async let first = singleFlight.run(key: old, notifyOnCommit: false) {
@@ -84,7 +120,7 @@ final class LibraryPresenceIndexTests: XCTestCase {
         let singleFlight = PresenceRefreshSingleFlight()
         let counter = RefreshInvocationCounter()
         let key = PresenceRefreshSingleFlight.Key(localGeneration: 1, remoteGeneration: 1,
-            profileKey: "A", remoteRevision: 1)
+            profileKey: "A", remoteVersion: .init(revision: 1))
         let input = LibraryPresenceIndex.BrowserLocalProjectionInput(profileKey: "A", seed: nil,
             backedUpFingerprints: [Data([1])])
         async let first = singleFlight.run(key: key, notifyOnCommit: false) {
@@ -164,7 +200,7 @@ final class LibraryPresenceIndexTests: XCTestCase {
 
     func testDisconnectedRemoteInputIsAuthoritativeEmpty() {
         let input = LibraryPresenceInputLoader.disconnectedRemoteInput(
-            revision: 9
+            version: .init(revision: 9)
         )
 
         XCTAssertTrue(input.isAuthoritative)
@@ -234,11 +270,11 @@ final class LibraryPresenceIndexTests: XCTestCase {
 
     func testRemoteStateCurrentnessRequiresMatchingOwnerAndRevision() {
         XCTAssertTrue(LibraryPresenceIndex.remoteStateIsCurrent(isBuilt: true,
-            ownerProfileKey: "profile", expectedProfileKey: "profile", committedRevision: 7, liveRevision: 7))
+            ownerProfileKey: "profile", expectedProfileKey: "profile", committedVersion: .init(revision: 7), liveVersion: .init(revision: 7)))
         XCTAssertFalse(LibraryPresenceIndex.remoteStateIsCurrent(isBuilt: true,
-            ownerProfileKey: nil, expectedProfileKey: "profile", committedRevision: 7, liveRevision: 7))
+            ownerProfileKey: nil, expectedProfileKey: "profile", committedVersion: .init(revision: 7), liveVersion: .init(revision: 7)))
         XCTAssertFalse(LibraryPresenceIndex.remoteStateIsCurrent(isBuilt: true,
-            ownerProfileKey: "profile", expectedProfileKey: "profile", committedRevision: 6, liveRevision: 7))
+            ownerProfileKey: "profile", expectedProfileKey: "profile", committedVersion: .init(revision: 6), liveVersion: .init(revision: 7)))
     }
 
     func testFullLibraryScanSelection() {

@@ -2,12 +2,14 @@ import Foundation
 
 final class BackupEventStream: @unchecked Sendable {
     let stream: AsyncStream<BackupEvent>
+    let reportsUploadMonthSummaries: Bool
 
     private let lock = NSLock()
     private var continuation: AsyncStream<BackupEvent>.Continuation?
     private var finished = false
 
-    init() {
+    init(reportsUploadMonthSummaries: Bool = false) {
+        self.reportsUploadMonthSummaries = reportsUploadMonthSummaries
         var captured: AsyncStream<BackupEvent>.Continuation?
         stream = AsyncStream { continuation in
             captured = continuation

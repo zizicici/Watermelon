@@ -22,6 +22,7 @@ final class DependencyContainer {
     }
     let storageProfileConnectionService: StorageProfileConnectionService
     let photoLibraryService: PhotoLibraryService
+    let peerImportPublication = PeerImportPublication()
     let hashIndexRepository: ContentHashIndexRepository
     let localHashIndexBuildService: LocalHashIndexBuildService
     let localIndexBuildCoordinator: LocalIndexBuildCoordinator

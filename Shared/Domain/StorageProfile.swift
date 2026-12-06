@@ -291,6 +291,7 @@ extension StorageType {
         case .sftp: return "arrow.up.folder"
         case .onedrive: return "cloud.fill"
         case .dropbox: return "shippingbox.fill"
+        case .iosDevice: return "iphone.radiowaves.left.and.right"
         case .googleDrive: return "externaldrive.badge.icloud"
         case .externalVolume: return "externaldrive"
         }
@@ -305,12 +306,16 @@ extension StorageType {
         case .sftp: return "SFTP"
         case .onedrive: return String(localized: "auth.onedrive.defaultName")
         case .dropbox: return "Dropbox"
+        case .iosDevice: return String(localized: "peer.title")
         case .googleDrive: return "Google Drive"
         }
     }
 
+    var supportsRepositoryStorage: Bool { self != .iosDevice }
+    static var repositoryStorageTypes: [StorageType] { nodeTypeDisplayOrder.filter(\.supportsRepositoryStorage) }
+
     static let nodeTypeDisplayOrder: [StorageType] = [
-        .externalVolume, .smb, .webdav, .sftp, .s3, .onedrive, .dropbox, .googleDrive
+        .iosDevice, .externalVolume, .smb, .webdav, .sftp, .s3, .onedrive, .dropbox, .googleDrive
     ]
 }
 
@@ -501,6 +506,7 @@ struct StorageProfile {
 
     var requiresStoredCredential: Bool {
         switch storageType {
+        case .iosDevice: return false
         case .smb, .webdav, .s3, .sftp, .onedrive, .dropbox, .googleDrive:
             return true
         case .externalVolume:
@@ -511,6 +517,7 @@ struct StorageProfile {
     // SFTP credentials are multi-field, so the single-string prompt can't reconstruct them.
     var supportsPasswordPrompt: Bool {
         switch storageType {
+        case .iosDevice: return false
         case .smb, .webdav, .s3:
             return true
         case .externalVolume, .sftp, .onedrive, .dropbox, .googleDrive:
@@ -524,6 +531,8 @@ struct StorageProfile {
 
     var displaySubtitle: String {
         switch storageType {
+        case .iosDevice:
+            return record.iosDeviceParams?.method.technologyName ?? storageType.sectionHeaderText
         case .externalVolume:
             if let path = record.externalVolumeParams?.displayPath, !path.isEmpty {
                 return Self.relativeExternalPath(from: path)
@@ -553,6 +562,15 @@ struct StorageProfile {
 }
 
 extension ServerProfileRecord {
+    var iosDeviceParams: IOSDeviceConnectionParams? {
+        guard resolvedStorageType == .iosDevice,
+              let params = decodedConnectionParams(as: IOSDeviceConnectionParams.self),
+              (try? params.validate()) != nil else { return nil }
+        return params
+    }
+
+    var supportsRepositoryStorage: Bool { resolvedStorageType.supportsRepositoryStorage }
+
     static let browserLinkCredentialPrefix = "browser-link:"
 
     var storageProfile: StorageProfile {
@@ -663,6 +681,7 @@ extension ServerProfileRecord {
             return RemoteStorageClientError.isConnectionUnavailable(error)
         }
         switch resolvedStorageType {
+        case .iosDevice: return RemoteStorageClientError.isConnectionUnavailable(error)
         case .externalVolume:
             return RemoteStorageClientError.isLikelyExternalStorageUnavailable(error)
         case .smb:

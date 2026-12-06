@@ -28,6 +28,35 @@ final class WorkerTests: XCTestCase {
         )
     }
 
+    func testPeerToRepositorySwitchBootstrapsDespiteMatchingRevisionWithoutDisconnect() async {
+        let worker = makeWorker()
+        let peerMonth = LibraryMonthKey(year: 2024, month: 1)
+        let repositoryMonth = LibraryMonthKey(year: 2024, month: 2)
+        let fingerprint = Data([0xAA])
+        let hash = Data([0xBB])
+        let cache = RemoteLibrarySnapshotCache()
+        cache.setProfileKey("repository")
+        cache.replaceMonth(repositoryMonth,
+            resources: [TestFixtures.remoteResource(year: 2024, month: 2, contentHash: hash)],
+            assets: [TestFixtures.remoteAsset(year: 2024, month: 2, fingerprint: fingerprint)],
+            assetResourceLinks: [TestFixtures.remoteLink(year: 2024, month: 2,
+                assetFingerprint: fingerprint, resourceHash: hash)])
+        _ = await worker.syncRemoteSnapshot(state: .init(revision: cache.currentRevision(),
+            isFullSnapshot: true, monthDeltas: [], profileKey: "peer:device",
+            monthSummaries: [.init(month: peerMonth, assetCount: 1, photoCount: 1, videoCount: 0,
+                totalSizeBytes: nil, fingerprints: [])]), hasActiveConnection: true)
+        XCTAssertFalse(cache.state(since: cache.currentRevision()).isFullSnapshot)
+        let revision = worker.remoteSnapshotRevisionForQuery(hasActiveConnection: true, profileKey: "repository")
+        XCTAssertNil(revision)
+
+        let changed = await worker.syncRemoteSnapshot(state: cache.state(since: revision), hasActiveConnection: true)
+        XCTAssertEqual(changed, [peerMonth, repositoryMonth])
+        XCTAssertNil(worker.monthRow(for: peerMonth).remote)
+        XCTAssertEqual(worker.monthRow(for: repositoryMonth).remote?.assetCount, 1)
+        XCTAssertEqual(worker.remoteSnapshotRevisionForQuery(hasActiveConnection: true,
+            profileKey: "repository"), cache.currentRevision())
+    }
+
     func testFingerprintValidationCandidatesRequireNewerModificationDate() {
         let rowAt = Date(timeIntervalSince1970: 1_000)
         let records = [
@@ -66,8 +95,6 @@ final class WorkerTests: XCTestCase {
     }
 
     func testRefreshLocalIndex_returnsEmpty_onScopeMismatch() async {
-        // Worker's `remoteOnlyItems` ANDs scope with hasActiveConnection + remote data
-        // presence so it can't isolate scope-mismatch alone — `refreshLocalIndex` can.
         let worker = makeWorker()
         worker._testSeed(
             scope: .device(.all),
@@ -223,7 +250,7 @@ final class WorkerTests: XCTestCase {
         )
 
         XCTAssertNil(
-            worker.remoteSnapshotRevisionForQuery(hasActiveConnection: true),
+            worker.remoteSnapshotRevisionForQuery(hasActiveConnection: true, profileKey: nil),
             "a cancelled connect can feed a disconnected partial snapshot; the next successful connect must request a full remote bootstrap"
         )
 
@@ -233,7 +260,7 @@ final class WorkerTests: XCTestCase {
         )
 
         XCTAssertEqual(
-            worker.remoteSnapshotRevisionForQuery(hasActiveConnection: true),
+            worker.remoteSnapshotRevisionForQuery(hasActiveConnection: true, profileKey: nil),
             8,
             "after a full connected bootstrap, later connected refreshes may resume incremental revision queries"
         )

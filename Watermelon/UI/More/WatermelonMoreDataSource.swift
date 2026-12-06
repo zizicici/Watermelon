@@ -10,6 +10,7 @@ import UIKit
 class WatermelonMoreDataSource: MoreViewControllerDataSource {
     private enum ItemID {
         static let pro = "pro"
+        static let nodeDiscovery = "nodeDiscovery"
         static let manageProfiles = "manageProfiles"
         static let storageUsage = "storageUsage"
         static let defaultDeviceScope = "defaultDeviceScope"
@@ -41,6 +42,7 @@ class WatermelonMoreDataSource: MoreViewControllerDataSource {
     )
 
     private let dependencies: DependencyContainer?
+    private let peerDeviceService: PeerDeviceNodeService?
     private let permissions: PermissionSettings
     private let onProfilesChanged: (() -> Void)?
     private let isMonthGroupingTimeZoneChangeBlocked: () -> Bool
@@ -48,9 +50,11 @@ class WatermelonMoreDataSource: MoreViewControllerDataSource {
     @MainActor
     init(
         dependencies: DependencyContainer?,
+        peerDeviceService: PeerDeviceNodeService? = nil,
         onProfilesChanged: (() -> Void)?,
         isMonthGroupingTimeZoneChangeBlocked: @escaping () -> Bool = { false }
     ) {
+        self.peerDeviceService = peerDeviceService
         self.dependencies = dependencies
         self.permissions = PermissionSettings()
         self.onProfilesChanged = onProfilesChanged
@@ -97,6 +101,7 @@ class WatermelonMoreDataSource: MoreViewControllerDataSource {
                 header: String(localized: "more.section.remoteStorage"),
                 items: [
                     MoreCustomItem(id: ItemID.manageProfiles, title: String(localized: "more.item.manageStorage")),
+                    MoreCustomItem(id: ItemID.nodeDiscovery, title: String(localized: "peer.discovery.setting")),
                 ]
             )))
             sections.append(.custom(MoreCustomSection(
@@ -137,8 +142,7 @@ class WatermelonMoreDataSource: MoreViewControllerDataSource {
                     )
                 ]
             )))
-            let bgEligible = ((try? dependencies.databaseManager.fetchServerProfiles()) ?? [])
-                .filter { $0.resolvedStorageType != .externalVolume }
+            let bgEligible = (try? dependencies.databaseManager.fetchBackgroundBackupEligibleProfiles()) ?? []
             let bgEnabledCount = bgEligible.filter { $0.backgroundBackupEnabled }.count
             sections.append(.custom(MoreCustomSection(
                 id: "backgroundBackup",
@@ -264,6 +268,10 @@ class WatermelonMoreDataSource: MoreViewControllerDataSource {
             switch item.id {
             case ItemID.pro:
                 controller.presentWatermelonPaywall()
+            case ItemID.nodeDiscovery:
+                if let peerDeviceService {
+                    controller.pushViewController(IOSNodeDiscoverySettingsViewController(service: peerDeviceService))
+                }
             case ItemID.manageProfiles:
                 guard let dependencies else { return }
                 let vc = ManageStorageProfilesViewController(dependencies: dependencies) { [weak self] in

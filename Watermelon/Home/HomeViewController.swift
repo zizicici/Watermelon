@@ -1,10 +1,15 @@
+import Combine
 import MarqueeLabel
 import MoreKit
+import Photos
 import SnapKit
 import UIKit
 
-enum HomeHeaderLayout {
+enum HomeHeaderStyle {
     static let areaHeight: CGFloat = 96
+    static let backgroundColor = UIColor.materialSurface(light: .Material.Green._100, darkTint: .Material.Green._200, darkAlpha: 0.16)
+    static let textColor = UIColor.materialOnContainer(light: .Material.Green._900, dark: .Material.Green._100)
+    static let titleFont = UIFont.systemFont(ofSize: 15, weight: .semibold)
 }
 
 enum ConnectionFailureAlertFactory {
@@ -15,7 +20,8 @@ enum ConnectionFailureAlertFactory {
         onEdit: @escaping () -> Void
     ) -> UIAlertController {
         let report = ConnectionFailurePresentation(profile: profile, error: error)
-        return make(report: report, title: String(localized: "home.alert.connectionFailed"), onDetails: onDetails, onEdit: onEdit)
+        return make(report: report, title: String(localized: "home.alert.connectionFailed"), onDetails: onDetails,
+                    onEdit: profile.supportsRepositoryStorage ? onEdit : nil)
     }
 
     static func make(
@@ -98,7 +104,15 @@ final class HomeViewController: UIViewController {
             openCurrentProfileSettings: { [weak self] in self?.openCurrentProfileSettings() },
             scrollToMonth: { [weak self] month in self?.scrollToMonth(month) },
             openLocalIndex: { [weak self] in self?.openLocalIndex() },
-            openDuplicates: { [weak self] in self?.openDuplicates() }
+            openDuplicates: { [weak self] in self?.openDuplicates() },
+            waitForNearbyPairing: { [weak self] in
+                guard #available(iOS 26.0, *), let self, self.presentedViewController == nil else { return }
+                self.nearbyPairingTask?.cancel()
+                self.nearbyPairingTask = Task { [weak self] in
+                    guard let self else { return }
+                    await AddWiFiAwareDeviceFlow.receive(from: self, service: self.store.peerDeviceService)
+                }
+            }
         )
     )
     private lazy var inboxTransferFlowCoordinator = InboxTransferFlowCoordinator(
@@ -130,7 +144,7 @@ final class HomeViewController: UIViewController {
     private var canStartInboxTransfer: Bool {
         !store.isExecutionActive
             && !store.isMaintenanceBlocked
-            && !store.connectionState.isConnecting
+            && !store.connectionController.hasPendingConnectionIntent
             && !dependencies.localIndexBuildCoordinator.isRunning
     }
 
@@ -207,6 +221,15 @@ final class HomeViewController: UIViewController {
     private var hasLoadedHeaderSummary = false
     private var didRequestReviewForCurrentExecution = false
     private var pendingSFTPHostKeyPromptContinuation: CheckedContinuation<Bool, Never>?
+    private var nearbyPairingTask: Task<Void, Never>?
+    private var peerAuthorizationPresentation: Task<Void, Never>?
+    private weak var peerAuthorizationAlert: UIAlertController?
+    private var peerCodePresentation: Task<Void, Never>?
+    private weak var peerCodeAlert: UIAlertController?
+    private weak var servingPage: PeerServingViewController?
+    private var servingPresentation: Task<Void, Never>?
+    private var servingObservation: AnyCancellable?
+    private var nodeDiscoveryObservation: AnyCancellable?
     private weak var sftpHostKeyPromptAlert: UIAlertController?
 
 
@@ -239,6 +262,9 @@ final class HomeViewController: UIViewController {
         for registration in pendingBrowserLinkRegistrations.values {
             dependencies.storageClientFactory.unregisterBrowserLink(token: registration)
         }
+        nearbyPairingTask?.cancel()
+        peerAuthorizationPresentation?.cancel()
+        peerCodePresentation?.cancel()
         resolveSFTPHostKeyPrompt(false)
         if let skipPromptID {
             cancelFailedItemSkipPrompt(id: skipPromptID)
@@ -299,8 +325,8 @@ final class HomeViewController: UIViewController {
 
     private func buildUI() {
         let leftHeaderBg = UIView()
-        leftHeaderBg.backgroundColor = .materialSurface(light: .Material.Green._100, darkTint: .Material.Green._200, darkAlpha: 0.16)
-        rightHeaderBg.backgroundColor = .materialSurface(light: .Material.Green._100, darkTint: .Material.Green._200, darkAlpha: 0.16)
+        leftHeaderBg.backgroundColor = HomeHeaderStyle.backgroundColor
+        rightHeaderBg.backgroundColor = HomeHeaderStyle.backgroundColor
 
         view.addSubview(leftHeaderBg)
         view.addSubview(rightHeaderBg)
@@ -308,15 +334,15 @@ final class HomeViewController: UIViewController {
         leftHeaderBg.snp.makeConstraints { make in
             make.top.leading.equalToSuperview()
             make.trailing.equalTo(view.snp.centerX).offset(-1)
-            make.bottom.equalTo(view.safeAreaLayoutGuide.snp.top).offset(HomeHeaderLayout.areaHeight)
+            make.bottom.equalTo(view.safeAreaLayoutGuide.snp.top).offset(HomeHeaderStyle.areaHeight)
         }
         rightHeaderBg.snp.makeConstraints { make in
             make.top.trailing.equalToSuperview()
             make.leading.equalTo(view.snp.centerX).offset(1)
-            make.bottom.equalTo(view.safeAreaLayoutGuide.snp.top).offset(HomeHeaderLayout.areaHeight)
+            make.bottom.equalTo(view.safeAreaLayoutGuide.snp.top).offset(HomeHeaderStyle.areaHeight)
         }
 
-        let headerTextColor = UIColor.materialOnContainer(light: .Material.Green._900, dark: .Material.Green._100)
+        let headerTextColor = HomeHeaderStyle.textColor
         let symbolConfig = UIImage.SymbolConfiguration(pointSize: 12)
 
         leftToggle.setImage(UIImage(systemName: "circle", withConfiguration: symbolConfig), for: .normal)
@@ -326,7 +352,7 @@ final class HomeViewController: UIViewController {
         leftToggle.addTarget(self, action: #selector(leftToggleTapped), for: .touchUpInside)
 
         configureLeftHeaderButton()
-        leftHeaderLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        leftHeaderLabel.font = HomeHeaderStyle.titleFont
         leftHeaderLabel.textColor = headerTextColor
         leftHeaderLabel.textAlignment = .center
         configureHeaderDetailLabel(leftHeaderCountLabel, color: headerTextColor)
@@ -570,7 +596,7 @@ final class HomeViewController: UIViewController {
         let isSelected = item.side == .local
             ? store.selection.localMonths.contains(item.month)
             : store.selection.remoteMonths.contains(item.month)
-        let selectionEnabled = store.isSelectable && (item.side == .local || store.isRemoteSelectionAllowed)
+        let selectionEnabled = store.canSelect(item.month, side: item.side == .local ? .local : .remote)
         cell.configure(
             monthTitle: summary.monthTitle, countText: summary.countAttributedText(color: HomeSeasonStyle.monthSecondaryTextColor(month: m)),
             sizeText: summary.sizeText,
@@ -596,14 +622,14 @@ final class HomeViewController: UIViewController {
         ) { [weak self] supplementaryView, _, indexPath in
             guard let self, indexPath.section < self.store.sections.count else { return }
             let section = self.store.sections[indexPath.section]
-            let leftState = self.store.selection.selectionState(forRows: section.rows, side: .local)
-            let rightState = self.store.selection.selectionState(forRows: section.rows, side: .remote)
+            let leftState = self.store.selectionState(forRows: section.rows, side: .local)
+            let rightState = self.store.selectionState(forRows: section.rows, side: .remote)
             let accentColor = self.leftHeaderLabel.textColor ?? .secondaryLabel
             supplementaryView.configure(section: section,
                                         sectionIndex: indexPath.section,
                                         leftState: leftState, rightState: rightState,
                                         leftSelectionEnabled: self.store.isSelectable,
-                                        rightSelectionEnabled: self.store.isSelectable && self.store.isRemoteSelectionAllowed,
+                                        rightSelectionEnabled: self.store.canSelect(.remote),
                                         selectedColor: accentColor, deselectedColor: UIColor.tertiaryLabel)
             supplementaryView.onLeftToggle = { [weak self] sectionIndex in
                 guard self?.confirmSelectionReadiness() == true else { return }
@@ -644,7 +670,131 @@ final class HomeViewController: UIViewController {
 
     // MARK: - Store Binding
 
+    private func presentPeerAuthorization(_ request: PeerDeviceNodeService.AuthorizationRequest?) {
+        peerAuthorizationPresentation?.cancel()
+        peerAuthorizationPresentation = nil
+        guard let request else {
+            peerAuthorizationAlert?.dismiss(animated: false)
+            peerAuthorizationAlert = nil
+            return
+        }
+        peerAuthorizationPresentation = whenPeerPresenterIsReady { [weak self] presenter in
+            self?.showPeerAuthorization(request, from: presenter)
+        }
+    }
+
+    private func whenPeerPresenterIsReady(_ show: @escaping (UIViewController) -> Void) -> Task<Void, Never> {
+        Task { [weak self] in
+            while !Task.isCancelled, self != nil {
+                if let presenter = self?.peerAuthorizationPresenter {
+                    show(presenter)
+                    return
+                }
+                do { try await Task.sleep(for: .milliseconds(200)) } catch { return }
+            }
+        }
+    }
+
+    private var peerAuthorizationPresenter: UIViewController? {
+        var presenter: UIViewController = navigationController ?? self
+        while let next = presenter.presentedViewController { presenter = next }
+        guard presenter.viewIfLoaded?.window?.windowScene?.activationState == .foregroundActive,
+              !presenter.isBeingPresented, !presenter.isBeingDismissed, !(presenter is UIAlertController) else { return nil }
+        return presenter
+    }
+
+    private func showPeerAuthorization(_ request: PeerDeviceNodeService.AuthorizationRequest, from presenter: UIViewController) {
+        let service = store.peerDeviceService
+        let alert = UIAlertController(title: String(localized: "peer.authorization.title"),
+            message: String.localizedStringWithFormat(String(localized: "peer.authorization.message"), request.deviceName),
+            preferredStyle: .alert)
+        for (allowed, title, style) in [(false, String(localized: "peer.authorization.decline"), UIAlertAction.Style.cancel),
+                                      (true, String(localized: "peer.authorization.allow"), .default)] {
+            alert.addAction(UIAlertAction(title: title, style: style) { [weak self] _ in
+                self?.peerAuthorizationAlert = nil
+                service.resolveAuthorization(request.id, allowed: allowed)
+            })
+        }
+        peerAuthorizationAlert = alert
+        presenter.present(alert, animated: ConsideringUser.animated)
+    }
+
+    private func presentPeerCode(_ request: PeerDeviceNodeService.PairingCodeRequest?) {
+        peerCodePresentation?.cancel()
+        peerCodePresentation = nil
+        peerCodeAlert?.dismiss(animated: false)
+        peerCodeAlert = nil
+        guard let request else { return }
+        peerCodePresentation = whenPeerPresenterIsReady { [weak self] presenter in
+            self?.showPeerCode(request, from: presenter)
+        }
+    }
+
+    private func showPeerCode(_ request: PeerDeviceNodeService.PairingCodeRequest, from presenter: UIViewController) {
+        let service = store.peerDeviceService
+        let alert = UIAlertController(title: request.code ?? String(localized: "peer.code.title"),
+            message: String.localizedStringWithFormat(request.code == nil ? String(localized: "peer.code.enter") :
+                String(localized: "peer.code.display"), request.deviceName), preferredStyle: .alert)
+        alert.addAction(UIAlertAction(title: String(localized: "common.cancel"), style: .cancel) { [weak self] _ in
+            self?.peerCodeAlert = nil
+            service.resolvePairingCode(request.id, code: nil)
+        })
+        if request.code == nil {
+            let submit = UIAlertAction(title: String(localized: "common.connect"), style: .default) { [weak self, weak alert] _ in
+                self?.peerCodeAlert = nil
+                service.resolvePairingCode(request.id, code: alert?.textFields?.first?.text)
+            }
+            submit.isEnabled = false
+            alert.addTextField { field in
+                field.keyboardType = .numberPad
+                field.textContentType = .oneTimeCode
+                field.accessibilityLabel = String(localized: "peer.code.title")
+                field.addAction(UIAction { [weak field, weak submit] _ in
+                    submit?.isEnabled = PeerCodeExchange.isValid(field?.text ?? "")
+                }, for: .editingChanged)
+            }
+            alert.addAction(submit)
+            alert.preferredAction = submit
+        }
+        peerCodeAlert = alert
+        presenter.present(alert, animated: ConsideringUser.animated)
+    }
+
     private func bindStore() {
+        let service = store.peerDeviceService
+        servingObservation = service.$servingConnection.receive(on: RunLoop.main).sink { [weak self, weak service] connection in
+            guard let self else { return }
+            self.servingPresentation?.cancel()
+            self.servingPage?.dismiss(animated: false)
+            self.servingPage = nil
+            guard let connection else { return }
+            self.servingPresentation = self.whenPeerPresenterIsReady { [weak self, weak service, weak connection] presenter in
+                guard let connection, let service, service.servingConnection === connection else { return }
+                let page = PeerServingViewController(deviceName: connection.name) { [weak service, weak connection] in
+                    guard let connection, service?.servingConnection === connection else { return }
+                    service?.disconnectServingDevice()
+                }
+                self?.servingPage = page
+                presenter.present(page, animated: false)
+            }
+        }
+        service.onAuthorizationRequest = { [weak self, weak service] request in
+            guard let self else {
+                if let request { service?.resolveAuthorization(request.id, allowed: false) }
+                return
+            }
+            self.presentPeerAuthorization(request)
+        }
+        service.onPairingCodeRequest = { [weak self, weak service] request in
+            guard let self else {
+                if let request { service?.resolvePairingCode(request.id, code: nil) }
+                return
+            }
+            self.presentPeerCode(request)
+        }
+        nodeDiscoveryObservation = service.$receivingModes.dropFirst().receive(on: RunLoop.main).sink { [weak self] _ in
+            self?.refreshDestinationMenus()
+        }
         store.onDisconnecting = { [weak self] in
             self?.cancelPendingBrowserLinkConnections()
             self?.endActiveBrowserLink()
@@ -673,6 +823,7 @@ final class HomeViewController: UIViewController {
         store.onAlert = { @MainActor [weak self] title, message in
             self?.showAlert(title: title, message: message)
         }
+
         store.onSkipDecisionRequest = { @MainActor [weak self] _, failure in
             await self?.presentFailedItemSkipPrompt(failure) ?? false
         }
@@ -684,7 +835,8 @@ final class HomeViewController: UIViewController {
         }
 
         store.onNeedsPasswordPrompt = { [weak self] profile, completion in
-            self?.presentPasswordPrompt(for: profile, completion: completion)
+            guard let self else { completion(nil); return }
+            self.presentPasswordPrompt(for: profile, completion: completion)
         }
 
         store.onNeedsSFTPHostKeyTrust = { [weak self] _, decision, actual in
@@ -796,13 +948,13 @@ final class HomeViewController: UIViewController {
                 forElementKind: UICollectionView.elementKindSectionHeader,
                 at: headerIndexPath
             ) as? MergedSectionHeaderView {
-                let leftState = store.selection.selectionState(forRows: ms.rows, side: .local)
-                let rightState = store.selection.selectionState(forRows: ms.rows, side: .remote)
+                let leftState = store.selectionState(forRows: ms.rows, side: .local)
+                let rightState = store.selectionState(forRows: ms.rows, side: .remote)
                 header.configure(section: ms,
                                  sectionIndex: sectionIndex,
                                  leftState: leftState, rightState: rightState,
                                  leftSelectionEnabled: store.isSelectable,
-                                 rightSelectionEnabled: store.isSelectable && store.isRemoteSelectionAllowed,
+                                 rightSelectionEnabled: store.canSelect(.remote),
                                  selectedColor: accentColor, deselectedColor: .tertiaryLabel)
             }
             for (rowIndex, row) in ms.rows.enumerated() {
@@ -844,13 +996,13 @@ final class HomeViewController: UIViewController {
                 forElementKind: UICollectionView.elementKindSectionHeader,
                 at: headerIndexPath
             ) as? MergedSectionHeaderView {
-                let leftState = store.selection.selectionState(forRows: ms.rows, side: .local)
-                let rightState = store.selection.selectionState(forRows: ms.rows, side: .remote)
+                let leftState = store.selectionState(forRows: ms.rows, side: .local)
+                let rightState = store.selectionState(forRows: ms.rows, side: .remote)
                 header.configure(section: ms,
                                  sectionIndex: sectionIndex,
                                  leftState: leftState, rightState: rightState,
                                  leftSelectionEnabled: store.isSelectable,
-                                 rightSelectionEnabled: store.isSelectable && store.isRemoteSelectionAllowed,
+                                 rightSelectionEnabled: store.canSelect(.remote),
                                  selectedColor: accentColor, deselectedColor: .tertiaryLabel)
             }
             for (rowIndex, row) in ms.rows.enumerated() where months.contains(row.month) {
@@ -883,19 +1035,17 @@ final class HomeViewController: UIViewController {
         }
 
         let localReady = store.localPhotoAccessState.isAuthorized
-        // Match the remote overlay/summaries: until the post-connect sync lands, `sections` still hold the
-        // prior connection's rows, so the toggle must stay hidden rather than mutate selection from stale truth.
-        let remoteReady = store.connectionState.isConnected && store.isRemoteReady
+        let showRemote = store.canDisplayRemoteMonths
 
         leftToggle.isHidden = !localReady
         if localReady {
-            leftToggle.setImage(UIImage(systemName: iconName(for: store.selection.selectionState(forRows: allRows, side: .local)), withConfiguration: config), for: .normal)
+            leftToggle.setImage(UIImage(systemName: iconName(for: store.selectionState(forRows: allRows, side: .local)), withConfiguration: config), for: .normal)
             leftToggle.tintColor = headerColor
         }
 
-        rightToggle.isHidden = !remoteReady
-        if remoteReady {
-            rightToggle.setImage(UIImage(systemName: iconName(for: store.selection.selectionState(forRows: allRows, side: .remote)), withConfiguration: config), for: .normal)
+        rightToggle.isHidden = !showRemote
+        if showRemote {
+            rightToggle.setImage(UIImage(systemName: iconName(for: store.selectionState(forRows: allRows, side: .remote)), withConfiguration: config), for: .normal)
             rightToggle.tintColor = store.isRemoteSelectionAllowed ? headerColor : .tertiaryLabel
             rightToggle.alpha = store.isRemoteSelectionAllowed ? 1.0 : 0.45
         }
@@ -916,7 +1066,7 @@ final class HomeViewController: UIViewController {
             HomeHeaderSummaryFormatter.applyPlaceholder(countLabel: leftHeaderCountLabel, sizeLabel: leftHeaderSizeLabel)
         }
 
-        if store.connectionState.isConnected, store.isRemoteReady,
+        if store.canDisplayRemoteMonths,
            let summary = HomeHeaderSummaryFormatter.aggregate(rowLookup: store.rowLookup, side: .remote, treatsEmptyAsZero: true) {
             HomeHeaderSummaryFormatter.apply(summary, countLabel: rightHeaderCountLabel, sizeLabel: rightHeaderSizeLabel, color: headerColor)
         } else {
@@ -1176,6 +1326,7 @@ final class HomeViewController: UIViewController {
 
         let dataSource = WatermelonMoreDataSource(
             dependencies: dependencies,
+            peerDeviceService: store.peerDeviceService,
             onProfilesChanged: { [weak self] in
                 self?.reloadProfiles()
             },
@@ -1333,6 +1484,7 @@ final class HomeViewController: UIViewController {
             }
         }
 
+        guard let editor else { return }
         if let navigationController {
             navigationController.pushViewController(editor, animated: ConsideringUser.pushAnimated)
             return
@@ -1435,14 +1587,16 @@ final class HomeViewController: UIViewController {
         // Read-only viewing — safe to open anytime (including while connecting / during backup). Remote
         // and merged tabs gate themselves on the live connection state.
         let dependencies = dependencies
+        let connectionController = store.connectionController
 
         let isConnected: () -> Bool = {
-            dependencies.appSession.activeProfile != nil &&
+            if let peer = connectionController.peerConnection { return peer.isReady }
+            return dependencies.appSession.activeProfile != nil &&
                 dependencies.appSession.activePassword != nil
         }
         let remoteStorageImage: () -> UIImage? = {
-            guard let profile = dependencies.appSession.activeProfile else {
-                return UIImage(systemName: "externaldrive")
+            guard let profile = connectionController.peerConnection?.profile ?? dependencies.appSession.activeProfile else {
+                return UIImage(systemName: connectionController.peerConnection == nil ? "externaldrive" : "iphone")
             }
             return profile.isBrowserLinkProfile
                 ? UIImage(systemName: "desktopcomputer")
@@ -1450,14 +1604,13 @@ final class HomeViewController: UIViewController {
         }
         // Every activation gets a new generation, including same-profile credential replacement.
         let sessionToken: () -> AnyHashable? = {
+            if let peer = connectionController.peerConnection { return AnyHashable(ObjectIdentifier(peer)) }
             let snapshot = dependencies.appSession.snapshot
             return snapshot.activeProfile == nil ? nil : AnyHashable(snapshot.generation)
         }
         // Full profile key of the connected remote (nil when disconnected) — lets LocalMediaSource gate
         // `.both` presence on the snapshot actually belonging to the current connection.
-        let sessionProfileKey: () -> String? = {
-            dependencies.appSession.activeProfile.map { RemoteIndexSyncService.remoteProfileKey($0) }
-        }
+        let sessionProfileKey = connectionController.browserProfileKeyProvider()
         // One presence authority for the whole browser session, shared by every source + thumbnail service +
         // action runner. It self-corrects on a profile A→B switch (profileKey read live).
         let presenceIndex = LibraryPresenceIndex(
@@ -1467,10 +1620,11 @@ final class HomeViewController: UIViewController {
             homeLocalSeedProvider: { [weak store] in
                 await store?.browserLocalSeed()
             },
-            homeLocalSeedChanges: store.dataManager.browserLocalSeedChanges
+            homeLocalSeedChanges: store.dataManager.browserLocalSeedChanges,
+            remoteSource: store.browserRemoteSource
         )
         func makeLocalSource(query: PhotoLibraryQuery = .library(.all)) -> LocalMediaSource {
-            LocalMediaSource(
+            return LocalMediaSource(
                 photoLibraryService: dependencies.photoLibraryService,
                 hashIndexRepository: dependencies.hashIndexRepository,
                 presenceIndex: presenceIndex,
@@ -1491,6 +1645,23 @@ final class HomeViewController: UIViewController {
             )
         }
 
+        func makeRemoteSource() -> (any RemoteLibraryMediaSource)? {
+            if let peer = connectionController.peerConnection {
+                return PeerLibraryMediaSource(catalog: peer.catalog, library: peer.library,
+                    fetchAssets: { [manager = store.dataManager] in await manager.fetchAssetsForPeerTransfer(localIdentifiers: $0) },
+                    localHandles: { [manager = store.dataManager] fingerprints, timeZone in
+                        await manager.localIdentifiersByMonth(for: fingerprints, timeZone: timeZone)
+                    },
+                    currentLocalHandle: { [manager = store.dataManager] item, timeZone in
+                        guard let fingerprint = item.fingerprint else { return nil }
+                        let calendar = LibraryMonthKey.monthCalendar(preference: timeZone)
+                        let month = LibraryMonthKey.from(date: LibraryCreationDate.normalized(milliseconds: item.creationDateMs).date, calendar: calendar)
+                        return manager.localIdentifierForCurrentBytes(fingerprint, month: month, timeZone: timeZone)
+                    })
+            }
+            return makeRemoteService().map { RemoteMediaSource(service: $0) }
+        }
+
         // A scoped album browses local-only (an album is a device collection); the full browser offers all modes.
         let transferLocalLibrary = transferMode ? MediaDropLocalLibraryController(
             photoLibraryService: dependencies.photoLibraryService,
@@ -1507,15 +1678,15 @@ final class HomeViewController: UIViewController {
             specs = [
                 .init(mode: .local, isAvailable: { true }, makeSource: { makeLocalSource() }),
                 .init(mode: .merged, isAvailable: isConnected, makeSource: {
-                    guard let service = makeRemoteService() else { return makeLocalSource() }
+                    guard let remote = makeRemoteSource() else { return makeLocalSource() }
                     return MergedMediaSource(
                         localSource: makeLocalSource(),
-                        remoteSource: RemoteMediaSource(service: service)
+                        remoteSource: remote
                     )
                 }),
                 .init(mode: .remote, isAvailable: isConnected, makeSource: {
-                    guard let service = makeRemoteService() else { return makeLocalSource() }
-                    return RemoteMediaSource(service: service)
+                    guard let remote = makeRemoteSource() else { return makeLocalSource() }
+                    return remote
                 }),
             ]
         }
@@ -1541,6 +1712,56 @@ final class HomeViewController: UIViewController {
             iCloudPhotoBackupMode: { ICloudPhotoBackupMode.getValue() },
             monthGroupingTimeZone: { [weak self] in
                 self?.store.dataManager.monthGroupingTimeZoneForLocalIndex() ?? .frozenCurrent()
+            },
+            remoteLibraryOperations: { [dataManager = store.dataManager] in
+                guard let peer = connectionController.peerConnection else { return nil }
+                let isCurrent = { connectionController.peerConnection === peer && peer.isConnected }
+                return RemoteLibraryOperations(isCurrent: isCurrent, contains: { item in
+                    isCurrent() && (try? peer.remoteHandles(for: [item]))?.isEmpty == false
+                }, canDelete: { item in
+                    isCurrent() && peer.canDelete(item)
+                }, upload: { identifiers, allowNetwork in
+                    guard isCurrent() else { throw PeerLibraryError.disconnected }
+                    try await LocalDownloadIndexPreflight.run(assetIDs: Set(identifiers),
+                        buildService: dependencies.localHashIndexBuildService,
+                        iCloudPhotoBackupMode: allowNetwork ? .enable : .disable)
+                    let transferSession = try await peer.requireTransferSession()
+                    try await peer.prepareRemoteComparison(in: transferSession)
+                    guard let view = peer.catalog.currentView() else { throw PeerLibraryError.stale }
+                    let matches = try await dataManager.peerUploadMatches(identifiers, in: view)
+                    let pending = identifiers.filter { !matches.contains($0) }
+                    try peer.validateTransferSession(transferSession)
+                    if !pending.isEmpty {
+                        try await peer.upload(identifiers: pending, allowNetworkAccess: allowNetwork, in: transferSession)
+                        peer.requestCatalogRefresh()
+                    }
+                }, download: { items in
+                    guard isCurrent() else { throw PeerLibraryError.disconnected }
+                    try await peer.refreshCatalog()
+                    let transferSession = try await peer.requireTransferSession()
+                    let handles = try peer.remoteHandles(for: items)
+                    let view = try await peer.prepareRemoteDownload(handles, in: transferSession)
+                    let matches = try await dataManager.peerDownloadMatches(handles, in: view)
+                    let pending = handles.filter { !matches.contains($0) }
+                    if !pending.isEmpty { try await peer.download(handles: pending, in: transferSession) }
+                }, prepareDeletion: { items in
+                    guard isCurrent() else { throw PeerLibraryError.disconnected }
+                    let localIDs = Set(items.compactMap { item in
+                        if case .local(let local, _) = item.backing { return local.identifier }
+                        return nil
+                    })
+                    let localAssets = localIDs.isEmpty ? [] : await dataManager.fetchAssetsForPeerTransfer(localIdentifiers: localIDs)
+                    let dates = Dictionary(uniqueKeysWithValues: localAssets.compactMap { asset in
+                        LibraryCreationDate.optionalMilliseconds(asset.creationDate).map { (asset.localIdentifier, $0) }
+                    })
+                    guard isCurrent() else { throw PeerLibraryError.disconnected }
+                    let plan = try await peer.prepareDeletion(for: items, localCreationDates: dates)
+                    guard isCurrent() else { throw PeerLibraryError.disconnected }
+                    return .init(count: plan.count, perform: { eligible, onWaitingForConfirmation in
+                        guard isCurrent() else { throw PeerLibraryError.disconnected }
+                        try await peer.delete(plan, for: eligible, onWaitingForConfirmation: onWaitingForConfirmation)
+                    })
+                })
             }
         ))
         let selectionAction: MediaBrowserGridViewController.SelectionAction? = transferMode
@@ -1756,12 +1977,13 @@ final class HomeViewController: UIViewController {
         }
 
         let counts = store.selection.counts()
+        let executionSide: SelectionSide = store.selection.remoteMonths.isEmpty ? .local : .remote
         actionPanel.render(
             state: SelectionActionPanelViewStateBuilder.selection(
                 backupCount: counts.backup,
                 downloadCount: counts.download,
                 complementCount: counts.complement,
-                canExecute: store.isSelectable && !isStartingExecution
+                canExecute: !isStartingExecution && store.canSelect(executionSide)
             ),
             menus: SelectionActionPanelMenus(
                 backup: menuFactory.buildCategory(for: .backup),
@@ -1860,13 +2082,26 @@ final class HomeViewController: UIViewController {
 
     private func updateRemoteOverlay() {
         let canInteractWithNodeOverlay = store.canInteractWithRemoteNode
+        remoteOverlay.backgroundColor = .appBackground
         switch store.connectionState {
-        case .connecting:
+        case .peer where store.canDisplayRemoteMonths:
+            remoteOverlay.isHidden = true
+            remoteNodeOverlayController.stopProgressAnimation()
+        case .peer(let connection):
+            remoteOverlay.isHidden = false
+            remoteNodeOverlayController.render(mode: .progress(message: connection.libraryOverlayMessage,
+                showsDisconnect: true, isLoading: connection.isConnected && connection.libraryError == nil),
+                profiles: store.savedProfiles, reachability: { [store] in store.reachability(for: $0) },
+                isInteractionEnabled: canInteractWithNodeOverlay)
+        case .connecting(let profile):
             remoteOverlay.isHidden = false
             let progress = store.remoteSyncProgress
+            let message = profile.resolvedStorageType == .iosDevice
+                ? store.peerDeviceService.outgoingStatus ?? String(localized: "peer.status.connecting")
+                : progress.map { remoteOverlayMessage(for: $0) } ?? String(localized: "home.overlay.scanningIndex")
             remoteNodeOverlayController.render(
                 mode: .progress(
-                    message: progress.map { remoteOverlayMessage(for: $0) } ?? String(localized: "home.overlay.scanningIndex"),
+                    message: message,
                     showsDisconnect: progress.map { !$0.isRepoUpgrade } ?? true
                 ),
                 profiles: store.savedProfiles,
@@ -1903,6 +2138,11 @@ final class HomeViewController: UIViewController {
 
     private func updateRightHeaderButton() {
         switch store.connectionState {
+        case .peer(let connection):
+            if connection.isConnecting { rightHeaderActivityIndicator.startAnimating() }
+            else { rightHeaderActivityIndicator.stopAnimating() }
+            if let profile = connection.profile { updateRightHeaderTitle(for: profile) }
+            else { rightHeaderLabel.text = connection.name }
         case .connecting(let profile):
             rightHeaderActivityIndicator.startAnimating()
             updateRightHeaderTitle(for: profile)
@@ -1957,6 +2197,11 @@ final class HomeViewController: UIViewController {
     }
 
     private func embedRemoteNodeOverlay() {
+        remoteNodeOverlayController.nearbyAvailable = store.peerDeviceService.canPickNearbyDevice
+        remoteNodeOverlayController.unaddedNearby = { [weak store] in
+            guard let store else { return [] }
+            return store.peerDeviceService.unaddedNearbyDevices(among: store.savedProfiles)
+        }
         remoteNodeOverlayController.onProfileSelected = { [weak self] profile in
             self?.store.connectProfile(profile)
         }
@@ -2015,7 +2260,7 @@ final class HomeViewController: UIViewController {
     }
 
     private func configureLeftHeaderButton() {
-        let headerTextColor = UIColor.materialOnContainer(light: .Material.Green._900, dark: .Material.Green._100)
+        let headerTextColor = HomeHeaderStyle.textColor
         leftHeaderLabel.text = headerTitle(for: store.localLibraryScope)
 
         var config = UIButton.Configuration.plain()
@@ -2055,9 +2300,9 @@ final class HomeViewController: UIViewController {
     }
 
     private func configureRightHeaderButton() {
-        let headerTextColor = UIColor.materialOnContainer(light: .Material.Green._900, dark: .Material.Green._100)
+        let headerTextColor = HomeHeaderStyle.textColor
         rightHeaderLabel.text = String(localized: "home.header.remoteStorage")
-        rightHeaderLabel.font = .systemFont(ofSize: 15, weight: .semibold)
+        rightHeaderLabel.font = HomeHeaderStyle.titleFont
         rightHeaderLabel.textColor = headerTextColor
         rightHeaderLabel.textAlignment = .center
         rightHeaderActivityIndicator.color = headerTextColor
@@ -2197,7 +2442,7 @@ final class HomeViewController: UIViewController {
     private var browserLinkUnavailableMessage: String? {
         switch BrowserLinkStartPolicy.blockReason(
             isConnected: store.connectionState.isConnected,
-            isConnecting: store.connectionState.isConnecting,
+            isConnecting: store.connectionController.hasPendingConnectionIntent,
             canInteractWithRemoteNode: store.canInteractWithRemoteNode
         ) {
         case .existingConnection:
@@ -2424,36 +2669,7 @@ final class HomeViewController: UIViewController {
             self?.reloadProfiles()
         }
 
-        if let navigationController {
-            let rootViewController = makeNewStorageRootViewController(
-                for: destination,
-                shouldPopToRootOnSave: true,
-                onExternalPersistedWhileInactive: onExternalPersistedWhileInactive,
-                onSaved: onSaved
-            )
-            navigationController.pushViewController(rootViewController, animated: ConsideringUser.pushAnimated)
-            return
-        }
-
-        let rootViewController = makeNewStorageRootViewController(
-            for: destination,
-            shouldPopToRootOnSave: false,
-            onExternalPersistedWhileInactive: onExternalPersistedWhileInactive
-        ) { [weak self] profile, _ in
-            self?.dismiss(animated: ConsideringUser.animated) {
-                self?.handleStorageCreated(profile)
-            }
-        }
-        rootViewController.navigationItem.leftBarButtonItem = UIBarButtonItem(
-            barButtonSystemItem: .close,
-            target: self,
-            action: #selector(dismissModalFlow)
-        )
-        let container = AppNavigationController(rootViewController: rootViewController)
-        if let presentation = container.sheetPresentationController {
-            presentation.prefersGrabberVisible = true
-        }
-        present(container, animated: ConsideringUser.animated)
+        presentNewStorage(destination, from: self, onExternalPersistedWhileInactive: onExternalPersistedWhileInactive, onSaved: onSaved)
     }
 
     private func openNewInboxTransferStorageFlow(
@@ -2483,42 +2699,63 @@ final class HomeViewController: UIViewController {
             }
         }
 
-        if let navigationController = presenter.navigationController {
-            let rootViewController = makeNewStorageRootViewController(
-                for: destination,
-                shouldPopToRootOnSave: true,
-                onExternalPersistedWhileInactive: { [weak self] _ in
-                    self?.reloadProfiles()
-                },
-                onSaved: startTransfer
-            )
-            navigationController.pushViewController(rootViewController, animated: ConsideringUser.pushAnimated)
+        presentNewStorage(destination, from: browser, onExternalPersistedWhileInactive: { [weak self] _ in
+            self?.reloadProfiles()
+        }, onSaved: startTransfer)
+    }
+
+    private func presentNewStorage(_ destination: NewStorageDestination, from presenter: UIViewController,
+                                   onExternalPersistedWhileInactive: @escaping (ServerProfileRecord) -> Void,
+                                   onSaved: @escaping (ServerProfileRecord, String) -> Void) {
+        if case .iosDevice(.nearby, let pairedID) = destination {
+            guard #available(iOS 26.0, *), presenter.presentedViewController == nil else { return }
+            nearbyPairingTask?.cancel()
+            let service = store.peerDeviceService
+            nearbyPairingTask = Task { [weak presenter] in
+                guard let presenter else { return }
+                do {
+                    let device: PeerDiscoveredDevice
+                    if let pairedID {
+                        guard let paired = service.directory.pairedDevices.first(where: { $0.id == pairedID }) else {
+                            throw PeerDiscoveryError.unavailable
+                        }
+                        device = paired
+                    } else {
+                        guard let paired = try await AddWiFiAwareDeviceFlow().select(from: presenter, directory: service.directory)
+                            else { return }
+                        device = paired
+                    }
+                    try Task.checkCancellation()
+                    onSaved(try service.savePairedNearbyDevice(device), "")
+                } catch {
+                    guard !Task.isCancelled, presenter.viewIfLoaded?.window != nil else { return }
+                    let alert = UIAlertController(title: String(localized: "common.error"), message: error.localizedDescription, preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: String(localized: "common.ok"), style: .cancel))
+                    presenter.present(alert, animated: ConsideringUser.animated)
+                }
+            }
             return
         }
 
-        let rootViewController = makeNewStorageRootViewController(
-            for: destination,
-            shouldPopToRootOnSave: false,
-            onExternalPersistedWhileInactive: { [weak self] _ in
-                self?.reloadProfiles()
-            },
-            onSaved: { [weak browser] profile, credential in
-                browser?.dismiss(animated: ConsideringUser.animated) {
-                    startTransfer(profile, credential)
-                }
+        let navigation = presenter.navigationController
+        let shouldPop = navigation != nil
+        let root = makeNewStorageRootViewController(for: destination, shouldPopToRootOnSave: shouldPop,
+            onExternalPersistedWhileInactive: onExternalPersistedWhileInactive) { [weak presenter] profile, credential in
+                if shouldPop { onSaved(profile, credential) }
+                else { presenter?.dismiss(animated: ConsideringUser.animated) { onSaved(profile, credential) } }
             }
-        )
-        rootViewController.navigationItem.leftBarButtonItem = UIBarButtonItem(
-            systemItem: .close,
-            primaryAction: UIAction { [weak browser] _ in
-                browser?.dismiss(animated: ConsideringUser.animated)
+        if let navigation {
+            navigation.pushViewController(root, animated: ConsideringUser.pushAnimated)
+        } else {
+            root.navigationItem.leftBarButtonItem = UIBarButtonItem(systemItem: .close, primaryAction: UIAction { [weak presenter] _ in
+                presenter?.dismiss(animated: ConsideringUser.animated)
+            })
+            let container = AppNavigationController(rootViewController: root)
+            if let sheet = container.sheetPresentationController {
+                sheet.prefersGrabberVisible = true
             }
-        )
-        let container = AppNavigationController(rootViewController: rootViewController)
-        if let presentation = container.sheetPresentationController {
-            presentation.prefersGrabberVisible = true
+            presenter.present(container, animated: ConsideringUser.animated)
         }
-        presenter.present(container, animated: ConsideringUser.animated)
     }
 
     private func makeNewStorageRootViewController(
@@ -2528,6 +2765,9 @@ final class HomeViewController: UIViewController {
         onSaved: @escaping (ServerProfileRecord, String) -> Void
     ) -> UIViewController {
         switch destination {
+        case .iosDevice:
+            return AddIOSDeviceViewController(service: store.peerDeviceService,
+                shouldPopToRootOnSave: shouldPopToRootOnSave, onSaved: onSaved)
         case .smb:
             return AddSMBServerLoginViewController(
                 dependencies: dependencies,
@@ -2595,6 +2835,8 @@ final class HomeViewController: UIViewController {
 
     private func handleStorageCreated(_ profile: ServerProfileRecord) {
         reloadProfiles()
+        // Bonjour setup already hands off the authenticated connection.
+        guard profile.iosDeviceParams?.method != .bonjour else { return }
         store.connectProfile(profile)
     }
 
@@ -2632,12 +2874,8 @@ final class HomeViewController: UIViewController {
     private var isStartingExecution = false
 
     private func executeTapped() {
-        guard !isStartingExecution, store.isSelectable else { return }
-        let backup = store.selection.months(for: .backup)
-        let download = store.selection.months(for: .download)
-        let complement = store.selection.months(for: .complement)
-
-        guard !backup.isEmpty || !download.isEmpty || !complement.isEmpty else { return }
+        guard !isStartingExecution, let request = store.executionSelection() else { return }
+        let (backup, download, complement) = (request.backup, request.download, request.complement)
 
         var lines: [String] = []
         // localizedStringWithFormat (not plain String(format:)) so these plural-variation keys resolve per locale.
@@ -2652,11 +2890,7 @@ final class HomeViewController: UIViewController {
                 await PresentationDismissalSequencer.waitUntilDismissed {
                     alert?.presentingViewController != nil || alert?.viewIfLoaded?.window != nil
                 }
-                await self?.startExecutionResolvingIncomplete(
-                    backup: backup,
-                    download: download,
-                    complement: complement
-                )
+                await self?.startExecutionResolvingIncomplete(request)
             }
         })
         present(alert, animated: true)
@@ -2664,7 +2898,7 @@ final class HomeViewController: UIViewController {
 
     // A restore that would touch incomplete remote records asks once, upfront, how to handle them: create new
     // (differently-fingerprinted) assets from the resolvable subset, skip them, or abort the whole run.
-    private func startExecutionResolvingIncomplete(backup: [LibraryMonthKey], download: [LibraryMonthKey], complement: [LibraryMonthKey]) async {
+    private func startExecutionResolvingIncomplete(_ request: HomeScreenStore.ExecutionSelection) async {
         isStartingExecution = true
         updateActionPanel()   // grey out Execute for the async window
         defer {
@@ -2673,21 +2907,19 @@ final class HomeViewController: UIViewController {
         }
         let incompleteCount: Int
         do {
-            incompleteCount = (download.isEmpty && complement.isEmpty)
-                ? 0
-                : try await store.incompleteDownloadItemCount(download: download, complement: complement)
+            incompleteCount = request.needsDownload ? try await store.incompleteDownloadItemCount(for: request) : 0
         } catch {
             guard !Task.isCancelled else { return }
             showAlert(title: String(localized: "common.error"), message: error.localizedDescription)
             return
         }
         guard incompleteCount > 0 else {
-            store.startExecution(backup: backup, download: download, complement: complement, incompletePolicy: .skip)
+            store.startExecution(request)
             return
         }
         switch await presentIncompleteDownloadPrompt(count: incompleteCount) {
         case .some(let policy):
-            store.startExecution(backup: backup, download: download, complement: complement, incompletePolicy: policy)
+            store.startExecution(request, incompletePolicy: policy)
         case .none:
             break   // aborted — start nothing
         }
@@ -2735,6 +2967,8 @@ final class HomeViewController: UIViewController {
         }
 
         switch store.connectionState {
+        case .peer(let connection):
+            if !connection.isConnected { messages.append(String(localized: "home.overlay.notConnected")) }
         case .connected:
             break
         case .connecting:
@@ -2822,7 +3056,8 @@ final class HomeViewController: UIViewController {
         present(alert, animated: true)
     }
 
-    private func presentPasswordPrompt(for profile: ServerProfileRecord, completion: @escaping (String) -> Void) {
+    private func presentPasswordPrompt(for profile: ServerProfileRecord, completion: @escaping (String?) -> Void) {
+        guard presentedViewController == nil, viewIfLoaded?.window != nil else { completion(nil); return }
         let title: String
         let placeholder: String
         switch profile.resolvedStorageType {
@@ -2839,10 +3074,9 @@ final class HomeViewController: UIViewController {
             textField.placeholder = placeholder
             textField.isSecureTextEntry = true
         }
-        alert.addAction(UIAlertAction(title: String(localized: "common.cancel"), style: .cancel))
+        alert.addAction(UIAlertAction(title: String(localized: "common.cancel"), style: .cancel) { _ in completion(nil) })
         alert.addAction(UIAlertAction(title: String(localized: "common.connect"), style: .default) { _ in
-            guard let password = alert.textFields?.first?.text else { return }
-            completion(password)
+            completion(alert.textFields?.first?.text)
         })
         present(alert, animated: true)
     }

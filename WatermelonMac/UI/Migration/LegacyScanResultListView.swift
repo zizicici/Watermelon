@@ -149,9 +149,10 @@ private struct ScanSummaryHeader: View {
         }
     }
 
-    private var estimatedSeconds: TimeInterval {
+    private var estimatedSeconds: TimeInterval? {
         let bytesPerSecond: Double
         switch storageType {
+        case .iosDevice: return nil
         case .externalVolume: bytesPerSecond = 60_000_000
         case .smb: bytesPerSecond = 12_000_000
         case .webdav: bytesPerSecond = 6_000_000
@@ -171,7 +172,7 @@ private struct ScanSummaryHeader: View {
                 summaryItem(String(localized: "migration.summary.bundles"), "\(totalBundles)")
                 summaryItem(String(localized: "migration.summary.files"), "\(totalResources)")
                 summaryItem(String(localized: "migration.summary.total"), formatBytes(totalBytes))
-                if bytesToImport > 0 {
+                if bytesToImport > 0, let estimatedSeconds {
                     summaryItem(String(localized: "migration.summary.estimatedTime"), formatDuration(estimatedSeconds))
                 }
             }

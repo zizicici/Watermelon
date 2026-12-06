@@ -1,7 +1,8 @@
 import Foundation
 
 struct HomeRemoteDelta {
-    let changedMonths: Set<LibraryMonthKey>
+    var changedMonths: Set<LibraryMonthKey> = []
+    var fingerprintChanges: Set<LibraryMonthKey> = []
 }
 
 /// In-memory mirror of remote month manifests, keyed by `RemoteLibrarySnapshotState.revision`.
@@ -12,11 +13,12 @@ struct HomeRemoteDelta {
 final class HomeRemoteIndexEngine: @unchecked Sendable {
     private var remoteFingerprintsByMonth: [LibraryMonthKey: Set<Data>] = [:]
     private var summaryByMonth: [LibraryMonthKey: HomeMonthSummary] = [:]
+    private var profileKey: String?
 
     private(set) var snapshotRevision: UInt64?
 
     var allMonths: Set<LibraryMonthKey> {
-        Set(remoteFingerprintsByMonth.keys)
+        Set(summaryByMonth.keys)
     }
 
     func fingerprints(for month: LibraryMonthKey) -> Set<Data> {
@@ -31,50 +33,62 @@ final class HomeRemoteIndexEngine: @unchecked Sendable {
         state: RemoteLibrarySnapshotState,
         hasActiveConnection: Bool
     ) -> HomeRemoteDelta {
-        var changedMonths = Set<LibraryMonthKey>()
-
         guard hasActiveConnection else {
-            if !remoteFingerprintsByMonth.isEmpty {
-                changedMonths.formUnion(remoteFingerprintsByMonth.keys)
-                clearRemoteState()
-            }
+            profileKey = nil
+            let delta = HomeRemoteDelta(changedMonths: allMonths, fingerprintChanges: Set(remoteFingerprintsByMonth.keys))
+            summaryByMonth.removeAll()
+            remoteFingerprintsByMonth.removeAll()
             snapshotRevision = state.revision
-            return HomeRemoteDelta(changedMonths: changedMonths)
+            return delta
         }
 
-        if snapshotRevision == state.revision, !state.isFullSnapshot {
-            return HomeRemoteDelta(changedMonths: changedMonths)
+        let ownerChanged = profileKey != state.profileKey
+        profileKey = state.profileKey
+        if !ownerChanged, snapshotRevision == state.revision, !state.isFullSnapshot {
+            return .init()
         }
 
-        if state.isFullSnapshot {
-            changedMonths.formUnion(remoteFingerprintsByMonth.keys)
-            clearRemoteState()
-        }
+        var removedMonths = state.isFullSnapshot || ownerChanged ? allMonths : []
+        var delta = HomeRemoteDelta()
 
         // Resolve here (on the worker queue, off-main) via the shared resolver, then map onto Home types.
-        for resolved in RemoteMonthResolver.resolveMany(state.monthDeltas) {
+        let summaries = state.monthSummaries ?? RemoteMonthResolver.resolveMany(state.monthDeltas).map {
+            RemoteLibraryMonthSummary(month: $0.month, assetCount: $0.assetCount,
+                photoCount: $0.photoCount, videoCount: $0.videoCount, totalSizeBytes: $0.totalSizeBytes,
+                fingerprints: $0.fingerprints)
+        }
+        for resolved in summaries {
             let month = resolved.month
-            changedMonths.insert(month)
-            remoteFingerprintsByMonth[month] = resolved.fingerprints.isEmpty ? nil : resolved.fingerprints
-            summaryByMonth[month] = resolved.assetCount > 0
+            removedMonths.remove(month)
+            let summary = resolved.assetCount > 0
                 ? HomeMonthSummary(
                     month: month,
                     assetCount: resolved.assetCount,
                     photoCount: resolved.photoCount,
                     videoCount: resolved.videoCount,
                     backedUpCount: nil,
-                    totalSizeBytes: resolved.totalSizeBytes
+                    totalSizeBytes: resolved.totalSizeBytes,
+                    uniqueAssetCount: resolved.uniqueAssetCount
                 )
                 : nil
+            if summaryByMonth[month] != summary {
+                summaryByMonth[month] = summary
+                delta.changedMonths.insert(month)
+            }
+            if fingerprints(for: month) != resolved.fingerprints {
+                remoteFingerprintsByMonth[month] = resolved.fingerprints.isEmpty ? nil : resolved.fingerprints
+                delta.fingerprintChanges.insert(month)
+                delta.changedMonths.insert(month)
+            }
+        }
+        for month in removedMonths {
+            summaryByMonth[month] = nil
+            if remoteFingerprintsByMonth.removeValue(forKey: month) != nil { delta.fingerprintChanges.insert(month) }
         }
 
+        delta.changedMonths.formUnion(removedMonths)
         snapshotRevision = state.revision
-        return HomeRemoteDelta(changedMonths: changedMonths)
-    }
-
-    private func clearRemoteState() {
-        remoteFingerprintsByMonth.removeAll()
-        summaryByMonth.removeAll()
+        return delta
     }
 
 }

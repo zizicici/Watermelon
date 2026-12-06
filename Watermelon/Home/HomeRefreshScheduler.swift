@@ -5,6 +5,11 @@ private let refreshLog = Logger(subsystem: "com.zizicici.watermelon", category: 
 
 @MainActor
 final class HomeRefreshScheduler {
+    struct RemoteRefreshResult {
+        var changedMonths: Set<LibraryMonthKey> = []
+        var readinessChanged = false
+    }
+
     struct Work: OptionSet, Sendable {
         let rawValue: Int
 
@@ -36,13 +41,14 @@ final class HomeRefreshScheduler {
         /// Called once per iteration after reloadLocal completes, before syncRemote runs.
         /// `hasMoreReloadPending` reflects whether another reloadLocal pass is queued.
         let afterReload: (_ scopeChanged: Bool, _ accessChanged: Bool, _ hasMoreReloadPending: Bool) -> Void
-        let syncRemote: () async -> Void
-        let onIterationComplete: (_ work: Work, _ scopeChanged: Bool, _ accessChanged: Bool, _ localMonths: Set<LibraryMonthKey>) -> Void
+        let syncRemote: () async -> RemoteRefreshResult
+        let onIterationComplete: (_ work: Work, _ scopeChanged: Bool, _ accessChanged: Bool, _ changedMonths: Set<LibraryMonthKey>) -> Void
     }
 
     private let hooks: Hooks
     private let coalescingInterval: Duration
     private var coalescingTask: Task<Void, Never>?
+    private var remoteCoalescingTask: Task<Void, Never>?
     private var task: Task<Void, Never>?
     private var pending: Work = []
     private var isRunningReloadLocal = false
@@ -73,11 +79,13 @@ final class HomeRefreshScheduler {
 
     deinit {
         coalescingTask?.cancel()
+        remoteCoalescingTask?.cancel()
         task?.cancel()
     }
 
     func enqueue(_ work: Work, coalescing: Bool = false) {
         guard !work.isEmpty else { return }
+        if work.contains(.syncRemote) { cancelRemoteCoalescingWindow() }
         if !work.intersection([.reloadLocal, .notifyConnection]).isEmpty {
             presentationRevision &+= 1
         }
@@ -90,12 +98,25 @@ final class HomeRefreshScheduler {
         startIfNeeded()
     }
 
+    func enqueueRemoteChanges() {
+        guard isActive, remoteCoalescingTask == nil, !pending.contains(.syncRemote) else { return }
+        remoteCoalescingTask = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(1)) } catch { return }
+            guard !Task.isCancelled, let self else { return }
+            self.remoteCoalescingTask = nil
+            self.enqueue(.syncRemote)
+        }
+    }
+
     func setActive(_ active: Bool) {
         guard isActive != active else { return }
         isActive = active
         presentationRevision &+= 1
         if active { startIfNeeded() }
-        else { cancelCoalescingWindow() }
+        else {
+            cancelCoalescingWindow()
+            cancelRemoteCoalescingWindow()
+        }
     }
 
     private func scheduleCoalescingWindow() {
@@ -114,6 +135,11 @@ final class HomeRefreshScheduler {
         coalescingTask = nil
     }
 
+    private func cancelRemoteCoalescingWindow() {
+        remoteCoalescingTask?.cancel()
+        remoteCoalescingTask = nil
+    }
+
     private func startIfNeeded() {
         guard isActive, !runnableWork.isEmpty, task == nil, coalescingTask == nil else { return }
         task = Task { [weak self] in
@@ -126,7 +152,7 @@ final class HomeRefreshScheduler {
 
     #if DEBUG
     func _testWaitUntilIdle() async {
-        while let scheduled = task ?? coalescingTask {
+        while let scheduled = task ?? coalescingTask ?? remoteCoalescingTask {
             await scheduled.value
         }
     }
@@ -134,7 +160,7 @@ final class HomeRefreshScheduler {
 
     private func runUntilDrained() async {
         while !Task.isCancelled, isActive {
-            let work = runnableWork
+            var work = runnableWork
             pending.subtract(work)
             cancelCoalescingWindow()
             guard !work.isEmpty else { return }
@@ -143,7 +169,7 @@ final class HomeRefreshScheduler {
             let start = CFAbsoluteTimeGetCurrent()
             var scopeChanged = false
             var accessChanged = false
-            var localMonths = Set<LibraryMonthKey>()
+            var changedMonths = Set<LibraryMonthKey>()
             var reloadElapsed = 0.0
             var syncElapsed = 0.0
 
@@ -167,7 +193,7 @@ final class HomeRefreshScheduler {
                     return
                 }
             } else if work.contains(.reconcileLocal) {
-                localMonths = await hooks.reconcileLocal()
+                changedMonths = await hooks.reconcileLocal()
                 guard !Task.isCancelled else { break }
                 guard isActive else {
                     pending.formUnion(work.subtracting(.reconcileLocal))
@@ -178,7 +204,9 @@ final class HomeRefreshScheduler {
 
             if work.contains(.syncRemote) {
                 let syncStart = CFAbsoluteTimeGetCurrent()
-                await hooks.syncRemote()
+                let result = await hooks.syncRemote()
+                changedMonths.formUnion(result.changedMonths)
+                if result.readinessChanged { work.insert(.notifyStructural) }
                 syncElapsed = CFAbsoluteTimeGetCurrent() - syncStart
                 guard !Task.isCancelled else { break }
                 guard isActive else {
@@ -197,7 +225,7 @@ final class HomeRefreshScheduler {
             }
 
             let postStart = CFAbsoluteTimeGetCurrent()
-            hooks.onIterationComplete(work, scopeChanged, accessChanged, localMonths)
+            hooks.onIterationComplete(work, scopeChanged, accessChanged, changedMonths)
             let postElapsed = CFAbsoluteTimeGetCurrent() - postStart
 
             let elapsed = CFAbsoluteTimeGetCurrent() - start

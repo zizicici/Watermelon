@@ -365,85 +365,85 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Watermelon Backup nutzt Ihr lokales Netzwerk, um Fotos auf Speicherknoten und Computern in der Nähe zu sichern."
+            "value" : "Watermelon Backup nutzt dein lokales Netzwerk, um Fotos auf Speicherknoten und Geräten in der Nähe zu sichern und zwischen Geräten zu übertragen."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Watermelon Backup uses your local network to connect to storage nodes and nearby computers for photo backup."
+            "value" : "Watermelon Backup uses your local network to connect to storage nodes and nearby devices to back up and transfer photos."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Backup Sandía usa tu red local para guardar fotos en nodos de almacenamiento y computadoras cercanas."
+            "value" : "Backup Sandía usa tu red local para conectarse a nodos de almacenamiento y dispositivos cercanos y hacer copias de seguridad y transferir fotos."
           }
         },
         "es-419" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Backup Sandía usa tu red local para respaldar fotos en nodos de almacenamiento y computadoras cercanas."
+            "value" : "Backup Sandía usa tu red local para conectarse a nodos de almacenamiento y dispositivos cercanos y respaldar y transferir fotos."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Watermelon Backup utilise votre réseau local pour sauvegarder vos photos sur des nœuds de stockage et des ordinateurs à proximité."
+            "value" : "Watermelon Backup utilise votre réseau local pour se connecter aux nœuds de stockage et aux appareils à proximité afin de sauvegarder et de transférer des photos."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "スイカバックアップはストレージノードや近くのコンピュータに写真をバックアップするためにローカルネットワークを使用します。"
+            "value" : "スイカバックアップは、写真のバックアップや転送のために、ローカルネットワーク経由でストレージノードや近くのデバイスに接続します。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "수박 백업은 스토리지 노드와 주변 컴퓨터에 사진을 백업하기 위해 로컬 네트워크를 사용합니다."
+            "value" : "수박 백업은 사진을 백업하고 전송하기 위해 로컬 네트워크를 통해 저장소 노드와 주변 기기에 연결합니다."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "O Backup Melancia usa sua rede local para fazer backup das fotos em nós de armazenamento e computadores próximos."
+            "value" : "O Backup Melancia usa sua rede local para se conectar a nós de armazenamento e dispositivos próximos para fazer backup e transferir fotos."
           }
         },
         "pt-PT" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "O Backup Melancia usa a sua rede local para fazer cópias de segurança das fotos em nós de armazenamento e computadores próximos."
+            "value" : "O Backup Melancia usa a sua rede local para se ligar a nós de armazenamento e dispositivos próximos para fazer cópias de segurança e transferir fotografias."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Арбуз Backup использует локальную сеть для резервного копирования фото на узлы хранения и находящиеся рядом компьютеры."
+            "value" : "Арбуз Backup использует локальную сеть для подключения к узлам хранения и устройствам поблизости, чтобы создавать резервные копии и передавать фотографии."
           }
         },
         "uk" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Кавун Backup використовує локальну мережу для резервного копіювання фотографій на вузли зберігання та комп’ютери поблизу."
+            "value" : "Кавун Backup використовує локальну мережу для підключення до вузлів зберігання та пристроїв поблизу, щоб створювати резервні копії й передавати фотографії."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "西瓜备份使用本地网络连接存储节点和附近的电脑，以备份你的照片。"
+            "value" : "西瓜备份使用本地网络连接存储节点和附近的设备，以备份和传输照片。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "西瓜備份使用本機網路連接儲存節點和附近的電腦，以備份你的照片。"
+            "value" : "西瓜備份使用區域網路連接儲存節點和附近的裝置，以備份和傳輸照片。"
           }
         },
         "zh-HK" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "西瓜備份使用本機網路連接儲存節點和附近的電腦，以備份你的相片。"
+            "value" : "西瓜備份使用區域網絡連接儲存節點和附近的裝置，以備份和傳送相片。"
           }
         }
       }
@@ -454,85 +454,85 @@
         "de" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Watermelon Backup schreibt nur dann in deine Fotomediathek, wenn du Fotos oder Videos aus einer Sicherung wiederherstellst, und fügt die ausgewählten Elemente wieder zur Fotos-App hinzu."
+            "value" : "Watermelon Backup fügt deiner Fotomediathek Fotos und Videos hinzu, wenn du ein Backup wiederherstellst oder eine Übertragung von einem anderen Gerät annimmst."
           }
         },
         "en" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Watermelon Backup writes to your photo library only when you restore photos or videos from a backup, placing the selected items back into the Photos app."
+            "value" : "Watermelon Backup adds photos and videos to your photo library when you restore a backup or accept a transfer from another device."
           }
         },
         "es" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Backup Sandía solo escribe en tu fototeca cuando restauras fotos o vídeos desde una copia de seguridad, devolviendo los elementos seleccionados a la app Fotos."
+            "value" : "Backup Sandía añade fotos y vídeos a tu fototeca cuando restauras una copia de seguridad o aceptas una transferencia desde otro dispositivo."
           }
         },
         "es-419" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Backup Sandía solo escribe en tu fototeca cuando restauras fotos o videos desde un respaldo, devolviendo los elementos seleccionados a la app Fotos."
+            "value" : "Backup Sandía agrega fotos y videos a tu fototeca cuando restauras un respaldo o aceptas una transferencia desde otro dispositivo."
           }
         },
         "fr" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Watermelon Backup n'écrit dans votre photothèque que lorsque vous restaurez des photos ou des vidéos depuis une sauvegarde, pour ajouter à nouveau les éléments sélectionnés dans l'app Photos."
+            "value" : "Watermelon Backup ajoute des photos et des vidéos à votre photothèque lorsque vous restaurez une sauvegarde ou acceptez un transfert depuis un autre appareil."
           }
         },
         "ja" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "バックアップから写真や動画を復元する場合にのみ、スイカバックアップは写真ライブラリに書き込み、選択した項目を「写真」Appに戻します。"
+            "value" : "スイカバックアップは、バックアップを復元するとき、または別のデバイスからの転送を受け入れたときに、写真やビデオを写真ライブラリに追加します。"
           }
         },
         "ko" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "수박 백업은 백업에서 사진이나 동영상을 복원할 때에만 사진 라이브러리에 기록하여 선택한 항목을 사진 앱에 다시 추가합니다."
+            "value" : "수박 백업은 백업을 복원하거나 다른 기기에서 전송을 수락할 때 사진과 비디오를 사진 보관함에 추가합니다."
           }
         },
         "pt-BR" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "O Backup Melancia só grava na sua biblioteca de fotos quando você restaura fotos ou vídeos a partir de um backup, devolvendo os itens selecionados ao app Fotos."
+            "value" : "O Backup Melancia adiciona fotos e vídeos à sua fototeca quando você restaura um backup ou aceita uma transferência de outro dispositivo."
           }
         },
         "pt-PT" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "O Backup Melancia só escreve na sua biblioteca de fotos quando restaura fotos ou vídeos a partir de uma cópia de segurança, colocando novamente os itens selecionados na app Fotos."
+            "value" : "O Backup Melancia adiciona fotografias e vídeos à sua fototeca quando restaura uma cópia de segurança ou aceita uma transferência de outro dispositivo."
           }
         },
         "ru" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Арбуз Backup записывает данные в вашу медиатеку только при восстановлении фото или видео из резервной копии — выбранные элементы возвращаются обратно в приложение «Фото»."
+            "value" : "Арбуз Backup добавляет фото и видео в вашу медиатеку, когда вы восстанавливаете резервную копию или принимаете передачу с другого устройства."
           }
         },
         "uk" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "Кавун Backup записує до фотобібліотеки лише під час відновлення фотографій або відео з резервної копії, повертаючи обрані елементи до програми «Фото»."
+            "value" : "Кавун Backup додає фото та відео до вашої медіатеки, коли ви відновлюєте резервну копію або приймаєте передавання з іншого пристрою."
           }
         },
         "zh-Hans" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "仅当你从备份中还原照片或视频时，西瓜备份才会写入你的照片图库，把所选内容重新加入「照片」App。"
+            "value" : "当你还原备份或接受其他设备的传输时，西瓜备份会将照片和视频加入你的系统照片图库。"
           }
         },
         "zh-Hant" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "僅當你從備份還原照片或影片時，西瓜備份才會寫入你的照片圖庫，將所選項目重新加入「照片」App。"
+            "value" : "當你還原備份或接受其他裝置的傳輸時，西瓜備份會將照片和影片加入你的系統照片圖庫。"
           }
         },
         "zh-HK" : {
           "stringUnit" : {
             "state" : "translated",
-            "value" : "僅當你從備份還原相片或影片時，西瓜備份才會寫入你的相片圖庫，將所選項目重新加入「相片」App。"
+            "value" : "當你還原備份或接受其他裝置的傳輸時，西瓜備份會將相片和影片加入你的系統相片圖庫。"
           }
         }
       }

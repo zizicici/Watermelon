@@ -3,27 +3,48 @@ import Photos
 
 // MARK: - Connection State
 
+struct PeerNodeConnectionState {
+    let id: String
+    let name: String
+    let isConnected: Bool
+    let isConnecting: Bool
+    var isUploading = false
+    var libraryError: String? = nil
+    var profile: ServerProfileRecord? = nil
+
+    var libraryOverlayMessage: String {
+        if let libraryError { return libraryError }
+        guard isConnected else { return String(localized: "home.execution.notConnected") }
+        return isUploading ? String(localized: "peer.transfer.sending") : String(localized: "home.overlay.scanningIndex")
+    }
+}
+
 enum ConnectionState {
     case disconnected
     case connecting(ServerProfileRecord)
     case connected(ServerProfileRecord)
+    case peer(PeerNodeConnectionState)
 
     var isConnected: Bool {
         if case .connected = self { return true }
+        if case .peer(let connection) = self { return connection.isConnected }
         return false
     }
 
     var isConnecting: Bool {
         if case .connecting = self { return true }
+        if case .peer(let connection) = self { return connection.isConnecting }
         return false
     }
 
     var activeProfile: ServerProfileRecord? {
         switch self {
         case .connected(let p), .connecting(let p): return p
+        case .peer(let connection): return connection.profile
         case .disconnected: return nil
         }
     }
+
 }
 
 enum LocalPhotoAccessState: Equatable {
@@ -84,14 +105,14 @@ struct SelectionState {
     }
 
     // A side toggle only selects months whose side carries truth; indicator denominators must use the same set.
-    static func selectableMonths(in rows: [HomeMonthRow], side: SelectionSide) -> Set<LibraryMonthKey> {
+    static func selectableMonths(in rows: some Sequence<HomeMonthRow>, side: SelectionSide) -> Set<LibraryMonthKey> {
         switch side {
         case .local:  return Set(rows.lazy.filter { $0.local != nil }.map(\.month))
         case .remote: return Set(rows.lazy.filter { $0.remote != nil }.map(\.month))
         }
     }
 
-    func selectionState(forRows rows: [HomeMonthRow], side: SelectionSide) -> HomeSelectionState {
+    func selectionState(forRows rows: some Sequence<HomeMonthRow>, side: SelectionSide) -> HomeSelectionState {
         selectionState(for: Self.selectableMonths(in: rows, side: side), side: side)
     }
 
@@ -263,6 +284,7 @@ struct HomeExecutionState {
     let backupMonths: [LibraryMonthKey]
     let downloadMonths: [LibraryMonthKey]
     let complementMonths: [LibraryMonthKey]
+    var peerUploadFractions: [LibraryMonthKey: Double] = [:]
 
     var executionMonths: Set<LibraryMonthKey> { Set(monthPlans.keys) }
 
@@ -284,6 +306,10 @@ struct HomeExecutionState {
     }
 
     func progressPercent(for month: LibraryMonthKey, row: HomeMonthRow?, intent fallbackIntent: MonthIntent?, matchedCount: Int) -> Double? {
+        if let phase = monthPlans[month]?.phase, phase == .uploading || phase == .uploadPaused,
+           let fraction = peerUploadFractions[month] {
+            return fraction * 100
+        }
         let basePercent = HomeProgressCalculator.basePercent(
             row: row,
             intent: intent(for: month) ?? fallbackIntent,
@@ -325,8 +351,8 @@ enum HomeProgressCalculator {
     ) -> Double? {
         guard let row, let intent else { return nil }
 
-        let localCount = row.local?.assetCount ?? 0
-        let remoteCount = row.remote?.assetCount ?? 0
+        let localCount = row.local?.uniqueAssetCount ?? row.local?.assetCount ?? 0
+        let remoteCount = row.remote?.uniqueAssetCount ?? row.remote?.assetCount ?? 0
 
         switch intent {
         case .backup:

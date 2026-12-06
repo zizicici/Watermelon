@@ -24,7 +24,7 @@ enum StorageNodeIcon {
         case .onedrive: "StorageOneDrive"
         case .dropbox: "StorageDropbox"
         case .googleDrive: "StorageGoogleDrive"
-        case .smb, .webdav, .externalVolume, .s3, .sftp: nil
+        case .smb, .webdav, .externalVolume, .s3, .sftp, .iosDevice: nil
         }
     }
 }

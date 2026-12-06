@@ -13,7 +13,8 @@ final class HomeLocalIndexEngine: @unchecked Sendable {
         let assetCount: Int
         let photoCount: Int
         let videoCount: Int
-        let backedUpCount: Int
+        var backedUpCount: Int
+        let uniqueAssetCount: Int?
     }
 
     private struct TrackedCollection {
@@ -116,7 +117,8 @@ final class HomeLocalIndexEngine: @unchecked Sendable {
             photoCount: agg.photoCount,
             videoCount: agg.videoCount,
             backedUpCount: agg.backedUpCount,
-            totalSizeBytes: monthFileSizes[month]
+            totalSizeBytes: monthFileSizes[month],
+            uniqueAssetCount: agg.uniqueAssetCount
         )
     }
 
@@ -404,10 +406,19 @@ final class HomeLocalIndexEngine: @unchecked Sendable {
     ) -> Set<LibraryMonthKey> {
         guard !affectedMonths.isEmpty else { return [] }
         let knownMonths = affectedMonths.filter { localAssetIDsByMonth[$0] != nil }
-        recomputeAggregates(
-            for: knownMonths,
-            remoteFingerprintsForMonth: remoteFingerprintsForMonth
-        )
+        var matched = Set<Data>()
+        for month in knownMonths {
+            let remote = remoteFingerprintsForMonth(month)
+            matched.removeAll(keepingCapacity: true)
+            if !remote.isEmpty, let identifiers = localAssetIDsByMonth[month] {
+                for id in identifiers {
+                    if let fingerprint = fingerprintByAssetID[id], remote.contains(fingerprint) {
+                        matched.insert(fingerprint)
+                    }
+                }
+            }
+            monthAggregates[month]?.backedUpCount = matched.count
+        }
         return knownMonths
     }
 
@@ -492,7 +503,7 @@ final class HomeLocalIndexEngine: @unchecked Sendable {
         remoteFingerprintsForMonth: (LibraryMonthKey) -> Set<Data>
     ) {
         // Per-month scratch Set reused across iterations to avoid repeated reallocations.
-        var seenBackedUpFingerprints = Set<Data>()
+        var seenFingerprints = Set<Data>()
         for month in months {
             guard let ids = localAssetIDsByMonth[month], !ids.isEmpty else {
                 monthAggregates[month] = nil
@@ -503,7 +514,9 @@ final class HomeLocalIndexEngine: @unchecked Sendable {
             let remoteSet = remoteFingerprintsForMonth(month)
             var photos = 0
             var videos = 0
-            seenBackedUpFingerprints.removeAll(keepingCapacity: true)
+            var backedUpCount = 0
+            var allIndexed = true
+            seenFingerprints.removeAll(keepingCapacity: true)
             for id in ids {
                 // livePhoto is folded into photoCount to match HomeRemoteIndexEngine's two-
                 // bucket taxonomy (HomeMonthSummary has no livePhotoCount field).
@@ -514,16 +527,17 @@ final class HomeLocalIndexEngine: @unchecked Sendable {
                     photos += 1
                 }
                 if let fp = fingerprintByAssetID[id] {
-                    if remoteSet.contains(fp) {
-                        seenBackedUpFingerprints.insert(fp)
+                    if seenFingerprints.insert(fp).inserted, remoteSet.contains(fp) {
+                        backedUpCount += 1
                     }
-                }
+                } else { allIndexed = false }
             }
             monthAggregates[month] = MonthAggregate(
                 assetCount: ids.count,
                 photoCount: photos,
                 videoCount: videos,
-                backedUpCount: seenBackedUpFingerprints.count
+                backedUpCount: backedUpCount,
+                uniqueAssetCount: allIndexed ? seenFingerprints.count : nil
             )
         }
     }

@@ -27,7 +27,8 @@ final class BackgroundBackupDataSourceTests: XCTestCase {
             try db.execute(sql: "ALTER TABLE server_profiles DROP COLUMN backgroundBackupDataSourceJSON")
             try db.execute(sql: "ALTER TABLE server_profiles DROP COLUMN backgroundBackupNotifyOnSuccess")
             try db.execute(sql: "ALTER TABLE server_profiles DROP COLUMN backgroundBackupNotifyOnFailure")
-            try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier = 'v7_background_backup_node_settings'")
+            try db.execute(sql: "DROP INDEX idx_local_assets_fingerprint_lookup")
+            try db.execute(sql: "DELETE FROM grdb_migrations WHERE identifier IN ('v7_background_backup_node_settings', 'v8_local_asset_fingerprint_lookup')")
         }
         database = nil
         database = try DatabaseManager(databaseURL: databaseURL)

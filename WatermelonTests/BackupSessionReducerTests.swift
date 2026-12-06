@@ -186,10 +186,8 @@ final class BackupSessionAsyncBridgeTests: XCTestCase {
                     home.session.assetIDsAwaitingInlineComplementResume()
                 },
                 onProgress: { progress in
-                    _ = home.session.handleUploadProgress(
-                        progress,
-                        now: 0,
-                        syncThrottleInterval: 0
+                    home.session.handleUploadProgress(
+                        progress
                     )
                 }
             )
@@ -222,16 +220,14 @@ private final class PausedComplementSessionBox {
             complement: [month],
             localAssetIDs: { _ in assetIDs }
         )
-        _ = session.handleUploadProgress(
+        session.handleUploadProgress(
             BackupSessionAsyncBridge.UploadProgress(
                 newlyStartedMonths: [month],
                 newlyCompletedMonths: [],
                 newlyLocalUploadDoneMonths: [],
                 newlyICloudUploadStartedMonths: [],
                 processedCountByMonth: [:]
-            ),
-            now: 0,
-            syncThrottleInterval: 0
+            )
         )
         _ = session.pause()
     }

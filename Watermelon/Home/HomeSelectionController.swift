@@ -9,6 +9,7 @@ final class HomeSelectionController {
         // prior connection's rows before then, so a remote selection would target not-yet-applied truth.
         var isRemoteReady: () -> Bool
         var sections: () -> [HomeMergedYearSection]
+        var committedRow: (LibraryMonthKey) -> HomeMonthRow?
     }
 
     private(set) var state = SelectionState()
@@ -18,9 +19,21 @@ final class HomeSelectionController {
         self.hooks = hooks
     }
 
+    func canSelect(_ side: SelectionSide) -> Bool {
+        hooks.isSelectable() && (side == .local || (hooks.isRemoteSelectionAllowed() && hooks.isRemoteReady()))
+    }
+
+    func canSelect(_ month: LibraryMonthKey, side: SelectionSide) -> Bool {
+        canSelect(side) && rowHasSide(month, side)
+    }
+
+    func selectionState(forRows rows: [HomeMonthRow], side: SelectionSide) -> HomeSelectionState {
+        state.selectionState(forRows: committedRows(in: rows), side: side)
+    }
+
     @discardableResult
     func toggleMonth(_ month: LibraryMonthKey, side: SelectionSide) -> Bool {
-        guard hooks.isSelectable() else { return false }
+        guard canSelect(side) else { return false }
         switch side {
         case .local:
             if state.localMonths.contains(month) {
@@ -30,7 +43,6 @@ final class HomeSelectionController {
                 state.localMonths.insert(month)
             }
         case .remote:
-            guard hooks.isRemoteSelectionAllowed(), hooks.isRemoteReady() else { return false }
             if state.remoteMonths.contains(month) {
                 state.remoteMonths.remove(month)
             } else {
@@ -43,10 +55,10 @@ final class HomeSelectionController {
 
     @discardableResult
     func toggleYear(sectionIndex: Int, side: SelectionSide) -> Bool {
-        guard hooks.isSelectable() else { return false }
+        guard canSelect(side) else { return false }
         let sections = hooks.sections()
-        guard sectionIndex < sections.count else { return false }
-        let allMonths = SelectionState.selectableMonths(in: sections[sectionIndex].rows, side: side)
+        guard sections.indices.contains(sectionIndex) else { return false }
+        let allMonths = SelectionState.selectableMonths(in: committedRows(in: sections[sectionIndex].rows), side: side)
         switch side {
         case .local:
             if allMonths.isSubset(of: state.localMonths) {
@@ -55,7 +67,6 @@ final class HomeSelectionController {
                 state.localMonths.formUnion(allMonths)
             }
         case .remote:
-            guard hooks.isRemoteSelectionAllowed(), hooks.isRemoteReady() else { return false }
             if allMonths.isSubset(of: state.remoteMonths) {
                 state.remoteMonths.subtract(allMonths)
             } else {
@@ -67,8 +78,8 @@ final class HomeSelectionController {
 
     @discardableResult
     func toggleAll(side: SelectionSide) -> Bool {
-        guard hooks.isSelectable() else { return false }
-        let allMonths = SelectionState.selectableMonths(in: hooks.sections().flatMap(\.rows), side: side)
+        guard canSelect(side) else { return false }
+        let allMonths = SelectionState.selectableMonths(in: committedRows(in: hooks.sections().flatMap(\.rows)), side: side)
         switch side {
         case .local:
             if allMonths.isSubset(of: state.localMonths) {
@@ -77,7 +88,6 @@ final class HomeSelectionController {
                 state.localMonths = allMonths
             }
         case .remote:
-            guard hooks.isRemoteSelectionAllowed(), hooks.isRemoteReady() else { return false }
             if allMonths.isSubset(of: state.remoteMonths) {
                 state.remoteMonths.removeAll()
             } else {
@@ -105,11 +115,12 @@ final class HomeSelectionController {
         state.intent(for: month)
     }
 
-    // A side may only be selected where that side has current truth, else it executes as a no-op backup/download.
-    private func rowHasSide(_ month: LibraryMonthKey, _ side: SelectionSide) -> Bool {
-        guard let row = hooks.sections().lazy.flatMap(\.rows).first(where: { $0.month == month }) else {
-            return false
-        }
+    private func committedRows(in rows: [HomeMonthRow]) -> some Sequence<HomeMonthRow> {
+        rows.lazy.compactMap { self.hooks.committedRow($0.month) }
+    }
+
+    func rowHasSide(_ month: LibraryMonthKey, _ side: SelectionSide) -> Bool {
+        guard let row = hooks.committedRow(month) else { return false }
         switch side {
         case .local:  return row.local != nil
         case .remote: return row.remote != nil

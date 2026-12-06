@@ -61,8 +61,8 @@ final class RemoteSnapshotOwnershipGateTests: XCTestCase {
         cache.replaceMonth(monthKey, resources: dataB.resources, assets: dataB.assets, assetResourceLinks: dataB.links)
 
         service.snapshotCache.removeConfirmedMonth(monthKey, profileKey: "profile-a")
-        XCTAssertEqual(cache.monthRawData(for: monthKey)?.resources.map(\.fileName), ["a.jpg"])
-        XCTAssertEqual(cache.monthRawData(for: monthKey)?.resources.first?.contentHash, Data([0xB1]), "B's month must survive A's late write-back")
+        XCTAssertEqual(cache.monthSnapshot(for: monthKey).delta?.resources.map(\.fileName), ["a.jpg"])
+        XCTAssertEqual(cache.monthSnapshot(for: monthKey).delta?.resources.first?.contentHash, Data([0xB1]), "B's month must survive A's late write-back")
 
         _ = service.snapshotCache.resetIfOwned(by: "profile-a")
         XCTAssertFalse(cache.allKnownMonths().isEmpty, "A's repo-gone reset must not wipe B's cache")

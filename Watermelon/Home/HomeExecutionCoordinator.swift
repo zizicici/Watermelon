@@ -1,5 +1,6 @@
 import Foundation
 import MoreKit
+import Combine
 
 struct HomeExecutionLogSnapshot {
     let statusText: String
@@ -45,6 +46,7 @@ struct HomeExecutionTransferTracker {
 
     private var totalBytes: Int64?
     private var progressByKey: [ResourceKey: ResourceProgress] = [:]
+    private var bytesByAttempt: [UUID: Int64] = [:]
     private var actualTransferredBytes: Int64 = 0
     private var samples: [Sample] = []
     private var lastProgressAt: CFAbsoluteTime?
@@ -63,6 +65,7 @@ struct HomeExecutionTransferTracker {
     mutating func clear() {
         totalBytes = nil
         progressByKey.removeAll(keepingCapacity: false)
+        bytesByAttempt.removeAll(keepingCapacity: false)
         actualTransferredBytes = 0
         samples.removeAll(keepingCapacity: false)
         lastProgressAt = nil
@@ -98,14 +101,25 @@ struct HomeExecutionTransferTracker {
             progress.committedBytes = committedBytes
             progressByKey[key] = progress
 
-            if actualDelta > 0 {
-                let (nextTransferredBytes, overflowed) = actualTransferredBytes.addingReportingOverflow(actualDelta)
-                actualTransferredBytes = overflowed ? .max : nextTransferredBytes
-                lastProgressAt = now
-                appendSample(now: now)
-            }
+            recordActualDelta(actualDelta, now: now)
         }
         return snapshot(now: now)
+    }
+
+    mutating func recordTransferredBytes(_ bytes: Int64, attemptID: UUID, now: CFAbsoluteTime) -> HomeExecutionTransferMetrics {
+        let previous = bytesByAttempt[attemptID] ?? 0
+        let current = max(previous, bytes)
+        bytesByAttempt[attemptID] = current
+        recordActualDelta(current - previous, now: now)
+        return snapshot(now: now)
+    }
+
+    private mutating func recordActualDelta(_ bytes: Int64, now: CFAbsoluteTime) {
+        guard bytes > 0 else { return }
+        let (total, overflow) = actualTransferredBytes.addingReportingOverflow(bytes)
+        actualTransferredBytes = overflow ? .max : total
+        lastProgressAt = now
+        appendSample(now: now)
     }
 
     mutating func snapshot(now: CFAbsoluteTime) -> HomeExecutionTransferMetrics {
@@ -235,6 +249,7 @@ struct HomeDownloadRunProgress {
 
 @MainActor
 final class HomeExecutionCoordinator {
+    var onUploadMonthSummary: ((LibraryMonthKey, BackupUploadMonthSummary?) -> Void)?
 
     private struct ExecutionSettingsSnapshot {
         let uploadWorkerCountOverride: Int?
@@ -258,7 +273,8 @@ final class HomeExecutionCoordinator {
             BackupRunConfigurationOverride(
                 workerCountOverride: uploadWorkerCountOverride,
                 iCloudPhotoBackupMode: iCloudPhotoBackupMode,
-                monthGroupingTimeZone: monthGroupingTimeZone
+                monthGroupingTimeZone: monthGroupingTimeZone,
+                reportsUploadMonthSummaries: true
             )
         }
     }
@@ -267,6 +283,7 @@ final class HomeExecutionCoordinator {
 
     var phase: ExecutionPhase? { session.phase }
     var needsUserDecision: Bool { pendingSkipDecision != nil }
+    var playsCompletionChime: Bool { !peerPassive }
     var isActive: Bool { session.isActive }
     var isRunning: Bool {
         switch session.phase {
@@ -301,9 +318,15 @@ final class HomeExecutionCoordinator {
     struct DataAccess {
         let localAssetIDs: (LibraryMonthKey) -> Set<String>
         let localMonthGroupingTimeZone: () -> MonthGroupingTimeZonePreference
-        let remoteOnlyItems: (LibraryMonthKey) async throws -> [RemoteAlbumItem]
+        let remoteOnlyItems: (LibraryMonthKey, HomeRemoteMonthQuery) async throws -> [RemoteAlbumItem]
         let syncRemoteData: () async -> Set<LibraryMonthKey>
         let refreshLocalIndex: (Set<String>) async -> Set<LibraryMonthKey>
+        var allLocalAssetIDs: () async -> Set<String> = { [] }
+        var beginPeerImportIndexCheck: (() async -> HomeDataProcessingWorker.PeerImportIndexInput?)? = nil
+        var finishPeerImportIndexCheck: (HomeDataProcessingWorker.PeerImportIndexInput, Bool) async -> Void = { _, _ in }
+        var peerDownloadMatches: ([String], PeerLibraryCatalog.View) async throws -> Set<String> = { _, _ in [] }
+        var peerUploadMatches: ([String], PeerLibraryCatalog.View) async throws -> Set<String> = { _, _ in [] }
+        var assetMonths: (Set<String>) async -> [LibraryMonthKey: Set<String>] = { _ in [:] }
     }
 
     // MARK: - Dependencies
@@ -317,7 +340,58 @@ final class HomeExecutionCoordinator {
 
     // MARK: - Runtime
 
+    private enum PeerExecution: Sendable {
+        case home(HomePeerConnection)
+        case incoming(HomePeerConnection, jobID: UUID)
+        case exporting(HomePeerConnection, identifiers: [String], plan: PeerLibraryProtocol.ExportPlan)
+
+        var connection: HomePeerConnection {
+            switch self {
+            case .home(let peer), .incoming(let peer, _), .exporting(let peer, _, _): peer
+            }
+        }
+
+        var isIncoming: Bool { if case .incoming = self { true } else { false } }
+        var isPassive: Bool { if case .home = self { false } else { true } }
+        var incomingJobID: UUID? { if case .incoming(_, let id) = self { id } else { nil } }
+        var exportIdentifiers: [String]? { if case .exporting(_, let ids, _) = self { ids } else { nil } }
+        var exportPlan: PeerLibraryProtocol.ExportPlan? { if case .exporting(_, _, let plan) = self { plan } else { nil } }
+    }
+
+    private struct PeerControlOperation: Sendable {
+        let peer: HomePeerConnection
+        let claim: AppRuntimeFlags.ExecutionClaim
+        let generation: UUID
+    }
+
     private var session = HomeExecutionSession()
+    private var peerExecution: PeerExecution?
+    private var peerDestination: HomePeerConnection? { peerExecution?.connection }
+    private var peerIncoming: Bool { peerExecution?.isIncoming == true }
+    private var peerPassive: Bool { peerExecution?.isPassive == true }
+    private var peerObservation: AnyCancellable?
+    private var peerUploadMonth: LibraryMonthKey?
+    private struct PeerUploadPlan {
+        let month: LibraryMonthKey
+        let identifiers: [String]
+        let alreadyPresent: Int
+        var total: Int { identifiers.count + alreadyPresent }
+    }
+    private var peerComparisonSession: UUID?
+    private var peerUploadPlan: PeerUploadPlan?
+    private struct PeerDownloadPlan { let id = UUID(); let handles: [String]; let total: Int; let alreadyPresent: Int }
+    private var peerDownloadPlans: [LibraryMonthKey: PeerDownloadPlan] = [:]
+    private var peerServiceTask: Task<Void, Error>?
+    private struct PeerAdmission {
+        let id = UUID()
+        let peer: HomePeerConnection
+        let sessionID: UUID
+        let jobID: UUID
+        let task: Task<Bool, Never>
+    }
+    private var peerAdmissionTask: PeerAdmission?
+    private var peerControlGeneration = UUID()
+    private var peerResumeTask: Task<Void, Never>?
     private let dataRefresher: HomeExecutionDataRefresher
     private var executionClaim: AppRuntimeFlags.ExecutionClaim?
     private struct ExecutionTaskHandle {
@@ -342,6 +416,8 @@ final class HomeExecutionCoordinator {
     private var executionSettingsSnapshot: ExecutionSettingsSnapshot?
     private var currentStatusText = String(localized: "home.execution.notStarted")
     private var transferTracker = HomeExecutionTransferTracker()
+    private var peerTransferProgress: Double?
+    private var peerExecutionProgress = PeerExecutionProgress()
     private var currentTransferMetrics = HomeExecutionTransferMetrics.inactive
     private var transferMetricsRefreshTask: Task<Void, Never>?
     private var estimatedUploadTotalBytes: Int64?
@@ -363,7 +439,6 @@ final class HomeExecutionCoordinator {
     private var lastLogNotifyTime: CFAbsoluteTime = 0
     private var pendingLogNotifyTask: Task<Void, Never>?
 
-    private static let syncThrottleInterval: CFAbsoluteTime = 2.0
     private static let logNotifyCoalesceInterval: CFAbsoluteTime = 0.5
     // Bound the live buffer; the full run log is durable on disk.
     nonisolated static let maxLiveLogEntries = 4000
@@ -396,10 +471,12 @@ final class HomeExecutionCoordinator {
 
     deinit {
         skipDecisionTask?.cancel()
+        peerResumeTask?.cancel()
         let pendingExecutionClaim = executionClaim
         let pendingExecutionTask = executionTask
         let pendingCancellationTask = hardCancellationTask
         let controller = backupSessionController
+        let pendingPeerExecution = peerExecution
         let flags = appRuntimeFlags
         pendingExecutionTask?.task.cancel()
         Task { @MainActor in
@@ -410,6 +487,7 @@ final class HomeExecutionCoordinator {
             if let cancellationTask {
                 _ = await cancellationTask.value
             }
+            if let peer = pendingPeerExecution?.connection { await peer.transfer.pauseOutgoing() }
             if let pendingExecutionClaim {
                 flags.exitExecution(pendingExecutionClaim)
             }
@@ -428,20 +506,220 @@ final class HomeExecutionCoordinator {
         logObservers[id] = nil
     }
 
+    func acceptIncomingPeer(_ peer: HomePeerConnection, offer: PeerTransferController.Offer) async -> Bool {
+        guard let sessionID = peer.transfer.sessionID else { return false }
+        await exitSettlementTask?.value
+        guard !Task.isCancelled, peer.transfer.sessionID == sessionID else { return false }
+        if let previous = peerAdmissionTask {
+            guard previous.peer === peer, previous.sessionID == sessionID, previous.jobID == offer.id,
+                  previous.task.isCancelled else { return false }
+            _ = await previous.task.value
+            if peerAdmissionTask?.id == previous.id { peerAdmissionTask = nil }
+        }
+        guard !Task.isCancelled, peer.transfer.sessionID == sessionID, peerAdmissionTask == nil else { return false }
+        let task = Task { @MainActor [weak self] in
+            await self?.prepareIncomingPeer(peer, offer: offer) ?? false
+        }
+        let admission = PeerAdmission(peer: peer, sessionID: sessionID, jobID: offer.id, task: task)
+        peerAdmissionTask = admission
+        defer { if peerAdmissionTask?.id == admission.id { peerAdmissionTask = nil } }
+        return await withTaskCancellationHandler { await task.value } onCancel: { task.cancel() }
+    }
+
+    private func prepareIncomingPeer(_ peer: HomePeerConnection, offer: PeerTransferController.Offer) async -> Bool {
+        let reusesClaim = peerDestination === peer && peerPassive && session.isActive && executionClaim != nil && peerServiceTask == nil
+        guard reusesClaim || (executionClaim == nil && !isActive && exitSettlementTask == nil) else { return false }
+        if !reusesClaim {
+            guard let claim = appRuntimeFlags.tryEnterExecution() else { return false }
+            executionClaim = claim
+        }
+        let admissionClaim = executionClaim
+        let hasPhotoAccess = await peer.transfer.photoAccess()
+        guard hasPhotoAccess, !Task.isCancelled, peer.model.connected else {
+            if !reusesClaim, let admissionClaim, executionClaim == admissionClaim {
+                executionClaim = nil
+                appRuntimeFlags.exitExecution(admissionClaim)
+            }
+            if !hasPhotoAccess, !Task.isCancelled {
+                onAlert?(String(localized: "common.error"), PeerTransferError.photoAccess.localizedDescription)
+            }
+            return false
+        }
+        let resumesJob = peerExecution?.incomingJobID == offer.id
+        resetPeerControl()
+        peerExecution = .incoming(peer, jobID: offer.id)
+        peerObservation = nil
+        if !resumesJob || executionSettingsSnapshot == nil {
+            executionSettingsSnapshot = ExecutionSettingsSnapshot.fromCurrentSettings(
+                profile: nil, monthGroupingTimeZone: dataAccess.localMonthGroupingTimeZone())
+        }
+        if resumesJob { peerExecutionProgress.beginRemainingSegment() }
+        else { peerExecutionProgress = .init(weights: [.transfer: 1]) }
+        session.enter(backup: [], download: [], complement: [], localAssetIDs: { _ in [] })
+        resetTransferMetricsForExecution(expectsUpload: false, downloadMonths: [])
+        startTransferMetricsRefreshLoop()
+        if !resumesJob || sessionLogStreamContinuation == nil {
+            logEntries.removeAll(keepingCapacity: true)
+            startSessionLogWriter(kind: .manual)
+        }
+        setStatusText(String(localized: "peer.transfer.receiving"), notifyState: false)
+        appendInfoLog(String(localized: "peer.transfer.receiving"))
+        notifyStateChanged()
+        let termination = HomeExecutionTerminationBridge()
+        executionTerminationBridge = termination
+        guard let control = beginPeerControl(state: .starting) else { return false }
+        defer {
+            finishPeerControl(control)
+            if Task.isCancelled || termination.shouldDrain { _ = session.pause() }
+            notifyStateChanged()
+        }
+        do {
+            try await preparePeerComparison()
+            return !Task.isCancelled && !termination.shouldDrain
+        } catch {
+            if !Task.isCancelled && !termination.shouldDrain {
+                setErrorStatus(error.localizedDescription, log: error.localizedDescription)
+                onAlert?(String(localized: "common.error"), error.localizedDescription)
+            }
+            return false
+        }
+    }
+
+    func preparePeerComparison(handles: Set<String>? = nil) async throws {
+        let input: HomeDataProcessingWorker.PeerImportIndexInput?
+        let assetIDs: Set<String>
+        if let handles {
+            input = nil
+            assetIDs = handles
+        } else if let begin = dataAccess.beginPeerImportIndexCheck {
+            guard let tracked = await begin() else { throw PeerLibraryError.denied }
+            input = tracked
+            assetIDs = tracked.assetIDs
+        } else {
+            input = nil
+            assetIDs = await dataAccess.allLocalAssetIDs()
+        }
+        do {
+            try await LocalDownloadIndexPreflight.run(assetIDs: assetIDs, buildService: localHashIndexBuildService,
+                iCloudPhotoBackupMode: activeExecutionSettingsSnapshot().iCloudPhotoBackupMode,
+                iCloudAttempts: Self.maxICloudPreflightAttempts)
+        } catch {
+            if let input { await dataAccess.finishPeerImportIndexCheck(input, false) }
+            throw error
+        }
+        if let input { await dataAccess.finishPeerImportIndexCheck(input, true) }
+    }
+
+    func endServing(_ peer: HomePeerConnection) {
+        if peerDestination === peer {
+            exit()
+        } else if let admission = peerAdmissionTask, admission.peer === peer {
+            admission.task.cancel()
+        }
+    }
+
+    func handleIncomingPeerEvent(_ event: PeerTransferController.IncomingEvent, from peer: HomePeerConnection? = nil) {
+        guard let peerDestination, peer == nil || peer === peerDestination, session.isActive else { return }
+        if case .stopped = event {
+            exit()
+            return
+        }
+        if !peerIncoming {
+            if case .progress(let snapshot) = event, peerDestination.isRequestingDownload {
+                updatePeerTransferMetrics(snapshot)
+                setStatusText(snapshot.status)
+                notifyStateChanged()
+            }
+            return
+        }
+        if case .failed = session.phase { return }
+        if session.phase == .completed { return }
+        switch event {
+        case .started:
+            setStatusText(String(localized: "peer.transfer.receiving"))
+        case .progress(let snapshot):
+            updatePeerTransferMetrics(snapshot)
+            setStatusText(snapshot.status)
+        case .completed(let snapshot):
+            resetPeerControl()
+            session.finishExecution()
+            deactivateTransferMetrics(notify: false)
+            currentTransferMetrics = .init(progressFraction: 1, speedBytesPerSecond: nil, remainingTimeSeconds: nil)
+            setStatusText(snapshot.status)
+            appendInfoLog(snapshot.status)
+        case .paused(let snapshot):
+            resetPeerControl()
+            _ = session.pause()
+            deactivateTransferMetrics(notify: false)
+            setStatusText(snapshot.status)
+        case .stopped:
+            return
+        case .failed(let error):
+            resetPeerControl()
+            _ = session.failExecution(reason: error.localizedDescription)
+            deactivateTransferMetrics(notify: false)
+            setErrorStatus(error.localizedDescription, log: error.localizedDescription)
+            onAlert?(String(localized: "common.error"), error.localizedDescription)
+        }
+        notifyStateChanged()
+    }
+
+    private func handlePeerProgress(_ snapshot: PeerTransferController.ProgressSnapshot) {
+        guard peerDestination != nil, !peerIncoming, session.isActive, snapshot.direction == .outgoing else { return }
+        let groups: [LibraryMonthKey: Set<String>]
+        if let month = peerUploadMonth { groups = [month: session.uploadAssetIDsByMonth[month] ?? []] }
+        else if peerServiceTask != nil { groups = session.uploadAssetIDsByMonth }
+        else { return }
+        var counts = session.processedCountByMonth
+        var started = Set<LibraryMonthKey>()
+        var remaining = snapshot.completedItems
+        var remainingSent = snapshot.sentItemPosition
+        for month in groups.keys.sorted() {
+            let total = groups[month]?.count ?? 0
+            let alreadyPresent = peerUploadPlan?.month == month ? peerUploadPlan?.alreadyPresent ?? 0 : 0
+            let pending = total - alreadyPresent
+            let transferred = min(max(0, remaining), pending)
+            let count = alreadyPresent + transferred
+            counts[month] = count
+            let sent = min(Double(pending), remainingSent)
+            if total > 0 && (sent > 0 || started.isEmpty) {
+                started.insert(month)
+                session.recordPeerUpload(fraction: (Double(alreadyPresent) + sent) / Double(total), for: month)
+            }
+            remainingSent -= sent
+            remaining -= transferred
+            if !peerPassive { peerExecutionProgress.record(.upload(month), completed: count, total: total) }
+        }
+        let progress = BackupSessionAsyncBridge.UploadProgress(newlyStartedMonths: started, newlyCompletedMonths: [],
+            newlyLocalUploadDoneMonths: [], newlyICloudUploadStartedMonths: [], processedCountByMonth: counts)
+        session.handleUploadProgress(progress)
+        updatePeerTransferMetrics(snapshot)
+        if transientControlState == nil, !snapshot.status.isEmpty {
+            setStatusText(snapshot.status, notifyState: false)
+        }
+        notifyStateChanged()
+    }
+
     // MARK: - Enter / Exit
 
     @discardableResult
-    func enter(backup: [LibraryMonthKey], download: [LibraryMonthKey], complement: [LibraryMonthKey], incompletePolicy: IncompleteDownloadPolicy = .skip) -> Bool {
+    func enter(backup: [LibraryMonthKey], download: [LibraryMonthKey], complement: [LibraryMonthKey], incompletePolicy: IncompleteDownloadPolicy = .skip,
+               peer: HomePeerConnection? = nil) -> Bool {
         guard executionClaim == nil, exitSettlementTask == nil else { return false }
         guard let executionClaim = dependencies.appRuntimeFlags.tryEnterExecution() else { return false }
         self.executionClaim = executionClaim
+        resetPeerControl()
+        peerExecution = peer.map(PeerExecution.home)
+        peerExecutionProgress = makePeerProgress(peer, backup: backup, download: download, complement: complement)
+        peerComparisonSession = nil
+        peerUploadPlan = nil
+        peerDownloadPlans.removeAll()
         incompleteDownloadPolicy = incompletePolicy
         executionTask = nil
         executionWorkStage = nil
         hardCancellationTask = nil
         exitSettlementTask = nil
         executionTerminationBridge = nil
-        transientControlState = nil
         downloadRunProgress = HomeDownloadRunProgress()
         clearPendingSkipDecision()
         executionSettingsSnapshot = ExecutionSettingsSnapshot.fromCurrentSettings(
@@ -457,19 +735,28 @@ final class HomeExecutionCoordinator {
         startTransferMetricsRefreshLoop()
         startSessionLogWriter(kind: .manual)
         session.enter(backup: backup, download: download, complement: complement, localAssetIDs: dataAccess.localAssetIDs)
+        if let peer {
+            peerObservation = peer.transfer.$snapshot.dropFirst().sink { [weak self] snapshot in self?.handlePeerProgress(snapshot) }
+        }
         setStatusText(String(localized: "home.execution.log.preparingExecution"), notifyState: false)
         appendInfoLog(String(format: String(localized: "home.execution.log.startExecution"), backup.count, download.count, complement.count))
         for line in AppExitMetricsMonitor.consumeSummaryLines() {
             appendDebugLog(line)
         }
         startMemoryWatermarkLoop()
-        let controller = BackupSessionController(dependencies: dependencies)
-        backupSessionController = controller
-        backupEventObserverID = controller.addEventObserver { [weak self] event in
-            self?.handleBackupEvent(event)
+        if peer == nil {
+            let controller = BackupSessionController(dependencies: dependencies)
+            backupSessionController = controller
+            backupEventObserverID = controller.addEventObserver { [weak self] event in
+                self?.handleBackupEvent(event)
+            }
+            backupBridge = BackupSessionAsyncBridge(backupSessionController: controller)
+            downloadHelper = DownloadWorkflowHelper(dependencies: dependencies)
+        } else {
+            backupSessionController = nil
+            backupBridge = nil
+            downloadHelper = nil
         }
-        backupBridge = BackupSessionAsyncBridge(backupSessionController: controller)
-        downloadHelper = DownloadWorkflowHelper(dependencies: dependencies)
         notifyStateChanged()
         startExecution()
         return true
@@ -477,6 +764,32 @@ final class HomeExecutionCoordinator {
 
     func exit() {
         if exitSettlementTask != nil { return }
+        resetPeerControl()
+        let peer = peerDestination
+        let admission = peerAdmissionTask?.task
+        let service = peerServiceTask
+        let interruption = peer?.transfer.interruptTransfer(.stop)
+        service?.cancel()
+        admission?.cancel()
+        let discardPeerOutbox = !peerIncoming
+        peerExecution = nil
+        peerObservation = nil
+        peerComparisonSession = nil
+        peerUploadPlan = nil
+        peerDownloadPlans.removeAll()
+        peerUploadMonth = nil
+        if peer != nil || admission != nil {
+            // Library request handlers can themselves be waiting for this settlement.
+            hardCancellationTask = Task {
+                if let peer {
+                    await interruption?.value
+                    await peer.transfer.awaitDrain()
+                }
+                _ = try? await service?.value
+                _ = await admission?.value
+                if discardPeerOutbox { try? await peer?.transfer.discardOutgoing() }
+            }
+        }
         let executionClaim = self.executionClaim
         self.executionClaim = nil
         let flags = dependencies.appRuntimeFlags
@@ -487,7 +800,6 @@ final class HomeExecutionCoordinator {
         executionWorkStage = nil
         executionTerminationBridge?.request(.stop)
         executionTerminationBridge = nil
-        transientControlState = nil
         downloadRunProgress = HomeDownloadRunProgress()
         clearPendingSkipDecision()
         executionSettingsSnapshot = nil
@@ -533,6 +845,33 @@ final class HomeExecutionCoordinator {
     }
 
     func pause() {
+        if let peer = peerDestination {
+            guard session.pause() != nil else { return }
+            guard let control = beginPeerControl(state: .pausing) else { return }
+            deactivateTransferMetrics(notify: false)
+            executionTerminationBridge?.request(.pause)
+            executionTask?.task.cancel()
+            let task = executionTask?.task
+            let admission = peerAdmissionTask?.task
+            let service = peerServiceTask
+            service?.cancel()
+            admission?.cancel()
+            setStatusText(String(localized: "home.execution.log.pausing"))
+            Task { @MainActor [weak self] in
+                await peer.transfer.pauseOutgoing()
+                await task?.value
+                _ = try? await service?.value
+                _ = await admission?.value
+                await peer.model.awaitDrain()
+                guard let self, self.isCurrentPeerControl(control),
+                      self.session.phase == .uploadPaused || self.session.phase == .downloadPaused else { return }
+                self.finishPeerControl(control)
+                self.setStatusText(String(localized: "home.execution.paused"))
+                self.notifyStateChanged()
+            }
+            notifyStateChanged()
+            return
+        }
         let uploadRunSnapshot = backupSessionController?.snapshot()
         let shouldPauseBeforeUploadStart =
             uploadRunSnapshot?.state == .idle &&
@@ -576,6 +915,23 @@ final class HomeExecutionCoordinator {
     func resume() {
         guard currentControlState == .idle else { return }
         guard session.resume() != nil else { return }
+        if peerPassive {
+            guard let control = beginPeerControl() else { return }
+            peerResumeTask = Task { @MainActor [weak self] in
+                defer {
+                    if let self, self.isCurrentPeerControl(control) { self.peerResumeTask = nil }
+                }
+                do { try await control.peer.ensureConnected() }
+                catch {
+                    guard let self, !Task.isCancelled, self.isCurrentPeerControl(control) else { return }
+                    self.failForMissingConnection(message: error.localizedDescription)
+                }
+            }
+            setStatusText(String(localized: "peer.transfer.waiting"))
+            notifyStateChanged()
+            return
+        }
+        if peerDestination != nil { peerExecutionProgress.beginRemainingSegment() }
         resetTransferMetricsForExecution(
             expectsUpload: session.shouldRunUploadPhase,
             downloadMonths: plannedDownloadMonthsForTransferMetrics()
@@ -589,6 +945,7 @@ final class HomeExecutionCoordinator {
     }
 
     func stop() {
+        if peerDestination != nil { exit(); return }
         switch session.phase {
         case .uploading:
             deactivateTransferMetrics()
@@ -661,6 +1018,29 @@ final class HomeExecutionCoordinator {
         }
     }
 
+    private func resetPeerControl() {
+        peerControlGeneration = UUID()
+        peerResumeTask?.cancel()
+        peerResumeTask = nil
+        transientControlState = nil
+    }
+
+    private func beginPeerControl(state: ExecutionControlState? = nil) -> PeerControlOperation? {
+        guard let peer = peerDestination, let claim = executionClaim else { return nil }
+        resetPeerControl()
+        transientControlState = state
+        return PeerControlOperation(peer: peer, claim: claim, generation: peerControlGeneration)
+    }
+
+    private func isCurrentPeerControl(_ control: PeerControlOperation) -> Bool {
+        peerDestination === control.peer && executionClaim == control.claim && peerControlGeneration == control.generation
+    }
+
+    private func finishPeerControl(_ control: PeerControlOperation) {
+        guard isCurrentPeerControl(control) else { return }
+        resetPeerControl()
+    }
+
     func failForMissingConnection(message: String? = nil) {
         guard let phase = session.phase else { return }
         switch phase {
@@ -670,8 +1050,8 @@ final class HomeExecutionCoordinator {
             break
         }
 
+        resetPeerControl()
         executionTask?.task.cancel()
-        transientControlState = nil
         clearPendingSkipDecision()
         dataRefresher.cancel()
         deactivateTransferMetrics()
@@ -694,14 +1074,12 @@ final class HomeExecutionCoordinator {
             guard !Task.isCancelled, !terminationBridge.shouldDrain else { return }
             self.setExecutionWorkStage(.preflight, for: executionID)
 
-            if self.session.needsLocalIndexPreflight,
+            if self.peerDestination == nil, self.session.needsLocalIndexPreflight,
                self.shouldRunLocalIndexPreflight() {
                 self.transientControlState = .starting
                 self.notifyStateChanged()
 
-                let prepared = await self.prepareLocalIndexIfNeeded(
-                    terminationControl: terminationBridge.control
-                )
+                let prepared = await self.prepareLocalIndexIfNeeded(terminationControl: terminationBridge.control)
                 guard !Task.isCancelled, !terminationBridge.shouldDrain else { return }
                 guard prepared else { return }
 
@@ -711,10 +1089,15 @@ final class HomeExecutionCoordinator {
                 self.notifyStateChanged()
             }
 
+            if let peer = self.peerDestination {
+                await self.runPeerExecution(peer, termination: terminationBridge, executionID: executionID)
+                return
+            }
+
             if self.session.shouldRunUploadPhase {
                 guard !Task.isCancelled else { return }
-                guard let backupBridge = self.backupBridge else { return }
                 self.setExecutionWorkStage(.upload, for: executionID)
+                guard let backupBridge = self.backupBridge else { return }
                 let scope = self.session.consumePendingUploadScope()
                 let runConfigurationOverride = self.activeExecutionSettingsSnapshot()
                     .makeUploadRunConfiguration()
@@ -743,17 +1126,276 @@ final class HomeExecutionCoordinator {
         executionWorkStage = (executionID, .preflight)
     }
 
+    func exportPeerAssets(_ identifiers: [String], to peer: HomePeerConnection,
+                          plan: PeerLibraryProtocol.ExportPlan) async throws {
+        guard let transferSession = peer.transfer.sessionID else { throw PeerTransferError.disconnected }
+        try peer.validateTransferSession(transferSession)
+        let reusesClaim = peerDestination === peer && peerPassive && executionClaim != nil && !peer.transfer.working
+        let continuesPlan = reusesClaim && peerExecution?.exportPlan?.id == plan.id
+        let resumesBatch = continuesPlan && peerExecution?.exportPlan == plan && peerExecution?.exportIdentifiers == identifiers
+        guard peerServiceTask == nil, exitSettlementTask == nil,
+              reusesClaim || (!isActive && executionClaim == nil) else { throw PeerLibraryError.busy }
+        if !reusesClaim {
+            guard let claim = appRuntimeFlags.tryEnterExecution() else { throw PeerLibraryError.busy }
+            executionClaim = claim
+        }
+        if !continuesPlan || executionSettingsSnapshot == nil {
+            executionSettingsSnapshot = ExecutionSettingsSnapshot.fromCurrentSettings(profile: nil,
+                monthGroupingTimeZone: dataAccess.localMonthGroupingTimeZone())
+        }
+        resetPeerControl()
+        peerExecution = .exporting(peer, identifiers: identifiers, plan: plan)
+        let task = Task { @MainActor [self] in
+            if !resumesBatch { try await peer.transfer.discardOutgoing() }
+            let groups = await dataAccess.assetMonths(Set(identifiers))
+            try Task.checkCancellation()
+            guard groups.values.reduce(0, { $0 + $1.count }) == Set(identifiers).count else { throw PeerLibraryError.notFound }
+            if resumesBatch { peerExecutionProgress.beginRemainingSegment() }
+            else { peerExecutionProgress = .init(weights: [.transfer: 1]) }
+            session.enter(backup: groups.keys.sorted(), download: [], complement: [], localAssetIDs: { groups[$0] ?? [] })
+            resetTransferMetricsForExecution(expectsUpload: true, downloadMonths: [])
+            startTransferMetricsRefreshLoop()
+            peerObservation = peer.transfer.$snapshot.dropFirst().sink { [weak self] in self?.handlePeerProgress($0) }
+            if !continuesPlan || sessionLogStreamContinuation == nil {
+                logEntries.removeAll(keepingCapacity: true)
+                startSessionLogWriter(kind: .manual)
+            }
+            notifyStateChanged()
+            executionTerminationBridge = HomeExecutionTerminationBridge()
+            let ordered = groups.keys.sorted().flatMap { (groups[$0] ?? []).sorted() }
+            try await peer.upload(identifiers: ordered,
+                allowNetworkAccess: activeExecutionSettingsSnapshot().iCloudPhotoBackupMode.allowsNetworkAccess, in: transferSession)
+            try Task.checkCancellation()
+            for month in groups.keys { session.completeComplementMonthUpload(month) }
+            session.finishExecution()
+            deactivateTransferMetrics(notify: false)
+            refreshTerminalStatus()
+            notifyStateChanged()
+        }
+        peerServiceTask = task
+        defer { peerServiceTask = nil; peerUploadMonth = nil }
+        do {
+            try await withTaskCancellationHandler { try await task.value } onCancel: { task.cancel() }
+        } catch {
+            await peer.transfer.awaitDrain()
+            if peerDestination === peer {
+                deactivateTransferMetrics(notify: false)
+                if !session.isActive, let claim = executionClaim {
+                    executionClaim = nil
+                    peerExecution = nil
+                    appRuntimeFlags.exitExecution(claim)
+                    throw error
+                }
+                if task.isCancelled || Task.isCancelled || error is CancellationError || !peer.isConnected { _ = session.pause() }
+                else { _ = session.failExecution(reason: error.localizedDescription) }
+                refreshTerminalStatus()
+                notifyStateChanged()
+            }
+            throw error
+        }
+    }
+
+    func performPeerLibraryOperation(_ peer: HomePeerConnection,
+                                    operation: @MainActor () async throws -> Void) async throws {
+        try Task.checkCancellation()
+        try await settlePassivePeerExecution(peer)
+        try Task.checkCancellation()
+        guard let _ = try await appRuntimeFlags.withExecutionLease({
+            try Task.checkCancellation()
+            try await operation()
+        }) else { throw PeerLibraryError.busy }
+    }
+
+    func settlePassivePeerExecution(_ peer: HomePeerConnection) async throws {
+        if peerDestination === peer && peerPassive && peerServiceTask == nil && !peer.transfer.working {
+            exit()
+            await exitSettlementTask?.value
+        }
+        guard !isActive else { throw PeerLibraryError.busy }
+    }
+
+    private func runPeerExecution(_ peer: HomePeerConnection, termination: HomeExecutionTerminationBridge,
+                                  executionID: UUID) async {
+        do {
+            let transferSession = try await peer.requireTransferSession()
+            if peerComparisonSession != transferSession {
+                transientControlState = .starting
+                setStatusText(String(localized: "home.execution.log.indexStatus"))
+                defer {
+                    if transientControlState == .starting {
+                        transientControlState = nil
+                        notifyStateChanged()
+                    }
+                }
+                let backup = session.backupMonths, download = session.downloadMonths, complement = session.complementMonths
+                let selected = session.uploadAssetIDsByMonth
+                let liveIDs = Set(await dataAccess.assetMonths(session.uploadScopeAssetIDs).values.joined())
+                if peerComparisonSession != nil {
+                    session.enter(backup: backup, download: download, complement: complement,
+                        localAssetIDs: { (selected[$0] ?? []).intersection(liveIDs) })
+                    peerUploadPlan = nil
+                    peerDownloadPlans.removeAll()
+                    peerExecutionProgress = makePeerProgress(peer, backup: backup, download: download, complement: complement)
+                    resetTransferMetricsForExecution(expectsUpload: session.shouldRunUploadPhase,
+                        downloadMonths: plannedDownloadMonthsForTransferMetrics())
+                }
+                if !download.isEmpty || !complement.isEmpty {
+                    try await preparePeerComparison()
+                } else {
+                    try await preparePeerComparison(handles: liveIDs)
+                }
+                if !backup.isEmpty || !complement.isEmpty {
+                    try await peer.prepareRemoteComparison(in: transferSession)
+                } else {
+                    try await peer.refreshCatalog()
+                }
+                try peer.validateTransferSession(transferSession)
+                session.markLocalIndexPreflightCompleted()
+                peerComparisonSession = transferSession
+            }
+            let uploadMonths = (session.backupMonths + session.complementMonths).sorted()
+            for month in uploadMonths where session.monthPlans[month]?.isTerminal != true {
+                try Task.checkCancellation()
+                let phase = session.monthPlans[month]?.phase
+                if phase != .uploadDone && phase != .downloading && phase != .downloadPaused {
+                    setExecutionWorkStage(.upload, for: executionID)
+                    try await uploadPeerMonth(month, peer: peer, in: transferSession)
+                }
+                if session.monthPlans[month]?.needsDownload == true {
+                    setExecutionWorkStage(.download, for: executionID)
+                    try await downloadPeerMonth(month, peer: peer, in: transferSession)
+                }
+            }
+            if session.shouldRunUploadPhase {
+                _ = session.handleUploadResult(.completed(failedCountByMonth: [:]))
+            }
+            let remaining = session.remainingDownloadMonths()
+            if !remaining.isEmpty { session.beginDownloadPhase() }
+            for month in remaining {
+                try Task.checkCancellation()
+                setExecutionWorkStage(.download, for: executionID)
+                try await downloadPeerMonth(month, peer: peer, in: transferSession)
+            }
+            try Task.checkCancellation()
+            guard !termination.shouldDrain else { return }
+            session.finishExecution()
+            if !session.backupMonths.isEmpty { peer.requestCatalogRefresh() }
+            appendInfoLog(String(localized: "home.execution.log.allTasksComplete"))
+            deactivateTransferMetrics(notify: false)
+            refreshTerminalStatus(notifyState: false)
+            notifyStateChanged()
+        } catch {
+            await peer.transfer.awaitDrain()
+            guard !Task.isCancelled, !termination.shouldDrain else { return }
+            deactivateTransferMetrics(notify: false)
+            let pauseStatus: String?
+            if case .stagingRetryFailed? = error as? PeerTransferError {
+                pauseStatus = error.localizedDescription
+            } else if !peer.isConnected || error is CancellationError {
+                pauseStatus = String(localized: "home.execution.paused")
+            } else {
+                pauseStatus = nil
+            }
+            if let pauseStatus {
+                _ = session.pause()
+                appendWarningLog(error.localizedDescription)
+                setStatusText(pauseStatus)
+            } else {
+                _ = session.failExecution(reason: error.localizedDescription)
+                setErrorStatus(error.localizedDescription, log: error.localizedDescription)
+                onAlert?(String(localized: "common.error"), error.localizedDescription)
+            }
+            notifyStateChanged()
+        }
+    }
+
+    private func uploadPeerMonth(_ month: LibraryMonthKey, peer: HomePeerConnection, in transferSession: UUID) async throws {
+        try peer.validateTransferSession(transferSession)
+        let plan: PeerUploadPlan
+        if let existing = peerUploadPlan, existing.month == month { plan = existing }
+        else {
+            let identifiers = (session.uploadAssetIDsByMonth[month] ?? []).sorted()
+            let alreadyPresent = try await peerUploadMatches(identifiers, peer: peer)
+            let pending = identifiers.filter { !alreadyPresent.contains($0) }
+            plan = PeerUploadPlan(month: month, identifiers: pending, alreadyPresent: identifiers.count - pending.count)
+            peerUploadPlan = plan
+        }
+        if !plan.identifiers.isEmpty {
+            peerUploadMonth = month
+            defer { peerUploadMonth = nil }
+            try await peer.upload(identifiers: plan.identifiers,
+                allowNetworkAccess: activeExecutionSettingsSnapshot().iCloudPhotoBackupMode.allowsNetworkAccess, in: transferSession)
+        }
+        try Task.checkCancellation()
+        var counts = session.processedCountByMonth
+        counts[month] = plan.total
+        session.handleUploadProgress(.init(newlyStartedMonths: [], newlyCompletedMonths: [month],
+            newlyLocalUploadDoneMonths: [], newlyICloudUploadStartedMonths: [], processedCountByMonth: counts))
+        peerUploadPlan = nil
+        peerExecutionProgress.finish(.upload(month))
+        refreshPeerProgress()
+        notifyStateChanged()
+        if !plan.identifiers.isEmpty, session.monthPlans[month]?.needsDownload == true {
+            try await peer.refreshCatalog()
+        }
+        try Task.checkCancellation()
+    }
+
+    private func peerUploadMatches(_ identifiers: [String], peer: HomePeerConnection) async throws -> Set<String> {
+        guard !identifiers.isEmpty else { return [] }
+        while true {
+            try await peer.refreshCatalogIfNeeded()
+            guard let view = peer.catalog.currentView() else { throw PeerLibraryError.stale }
+            let matches = try await dataAccess.peerUploadMatches(identifiers, view)
+            try Task.checkCancellation()
+            if peer.catalog.currentView()?.snapshot.revision == view.snapshot.revision { return matches }
+        }
+    }
+
+    private func downloadPeerMonth(_ month: LibraryMonthKey, peer: HomePeerConnection, in transferSession: UUID) async throws {
+        try peer.validateTransferSession(transferSession)
+        session.beginDownloadMonth(month)
+        setStatusText(String(localized: "home.execution.downloading"))
+        notifyStateChanged()
+        let plan: PeerDownloadPlan
+        if let existing = peerDownloadPlans[month] { plan = existing }
+        else {
+            try await peer.refreshCatalogIfNeeded()
+            guard let view = peer.catalog.currentView() else { throw PeerLibraryError.stale }
+            let handles = view.assets(in: month).map(\.handle)
+            let comparison = try await peer.prepareRemoteDownload(handles, in: transferSession)
+            let matches = try await dataAccess.peerDownloadMatches(handles, comparison)
+            try peer.validateTransferSession(transferSession)
+            let pending = handles.filter { !matches.contains($0) }
+            plan = PeerDownloadPlan(handles: pending, total: handles.count, alreadyPresent: matches.count)
+            peerDownloadPlans[month] = plan
+        }
+        session.updateDownloadProgress(month, completed: plan.alreadyPresent, total: plan.total)
+        peerExecutionProgress.record(.download(month), completed: plan.alreadyPresent, total: plan.total)
+        refreshPeerProgress()
+        if !plan.handles.isEmpty {
+            try await peer.download(handles: plan.handles, in: transferSession, planID: plan.id) { [weak self] completed in
+                guard let self, self.peerDestination === peer else { return }
+                self.session.updateDownloadProgress(month, completed: plan.alreadyPresent + completed, total: plan.total)
+                self.peerExecutionProgress.record(.download(month), completed: plan.alreadyPresent + completed, total: plan.total)
+                self.refreshPeerProgress()
+                self.notifyStateChanged()
+            }
+        }
+        try Task.checkCancellation()
+        await dataRefresher.refreshLocalIndexAndNotify([])
+        try Task.checkCancellation()
+        session.completeDownloadMonth(month)
+        peerDownloadPlans[month] = nil
+        peerExecutionProgress.finish(.download(month))
+        refreshPeerProgress()
+        notifyStateChanged()
+    }
+
     // MARK: - Upload Phase
 
     private func handleUploadProgress(_ progress: BackupSessionAsyncBridge.UploadProgress) {
-        let shouldSyncRemoteData = session.handleUploadProgress(
-            progress,
-            now: CFAbsoluteTimeGetCurrent(),
-            syncThrottleInterval: Self.syncThrottleInterval
-        )
-        if shouldSyncRemoteData {
-            dataRefresher.scheduleRemoteSync()
-        }
+        session.handleUploadProgress(progress)
         if transientControlState == nil, let text = phaseStatusText() {
             setStatusText(text, notifyState: false)
         }
@@ -847,7 +1489,7 @@ final class HomeExecutionCoordinator {
         appendInfoLog(String(format: String(localized: "home.execution.log.startDownloadPhase"), remaining.count))
         setStatusText(phaseStatusText() ?? String(localized: "home.execution.downloading"), notifyState: false)
         if estimatedDownloadTotalBytes == nil {
-            updateEstimatedDownloadTotalBytes(await estimatedDownloadBytes(for: plannedDownloadMonthsForTransferMetrics()))
+            updateEstimatedDownloadTotalBytes(await estimatedDownloadBytes(for: plannedDownloadMonthsForTransferMetrics(), profile: context.profile))
         }
         notifyStateChanged()
 
@@ -913,11 +1555,12 @@ final class HomeExecutionCoordinator {
         return true
     }
 
-    private func estimatedDownloadBytes(for months: [LibraryMonthKey]) async -> Int64? {
+    private func estimatedDownloadBytes(for months: [LibraryMonthKey], profile: ServerProfileRecord) async -> Int64? {
+        let query = HomeRemoteMonthQuery(profileKey: RemoteIndexSyncService.remoteProfileKey(profile))
         var totalBytes: Int64 = 0
         for month in months {
             guard !Task.isCancelled else { return nil }
-            guard let remoteItems = try? await dataAccess.remoteOnlyItems(month) else { return nil }
+            guard let remoteItems = try? await dataAccess.remoteOnlyItems(month, query) else { return nil }
             let items = downloadRunProgress.pendingItems(remoteItems, in: month)
             totalBytes += DownloadWorkflowHelper.estimatedDownloadBytes(for: items, incompletePolicy: incompleteDownloadPolicy) ?? 0
         }
@@ -987,16 +1630,20 @@ final class HomeExecutionCoordinator {
     }
 
     private func shouldRunLocalIndexPreflight() -> Bool {
+        if peerDestination != nil { return true }
         if session.requiresCompleteLocalIndexBeforeExecution { return true }
         return activeExecutionSettingsSnapshot().iCloudPhotoBackupMode != .disable
     }
 
     private func prepareLocalIndexIfNeeded(
-        terminationControl: ExecutionTerminationControl
+        terminationControl: ExecutionTerminationControl,
+        assetIDs suppliedAssetIDs: Set<String>? = nil,
+        requiresComplete suppliedRequirement: Bool? = nil
     ) async -> Bool {
 
         let settings = activeExecutionSettingsSnapshot()
-        let assetIDs = assetIDsForLocalHashIndexPreflight()
+        let assetIDs = suppliedAssetIDs ?? assetIDsForLocalHashIndexPreflight()
+        let requiresComplete = suppliedRequirement ?? session.requiresCompleteLocalIndexBeforeExecution
         guard !assetIDs.isEmpty else {
             session.markLocalIndexPreflightCompleted()
             return true
@@ -1023,7 +1670,7 @@ final class HomeExecutionCoordinator {
             }
 
             let result: LocalHashIndexBuildResult
-            if session.requiresCompleteLocalIndexBeforeExecution,
+            if requiresComplete,
                !initialResult.unavailableAssetIDs.isEmpty,
                settings.iCloudPhotoBackupMode == .enable {
                 appendWarningLog(String(format: String(localized: "home.execution.log.icloudFound"), initialResult.unavailableAssetIDs.count))
@@ -1080,7 +1727,7 @@ final class HomeExecutionCoordinator {
                 level: result.incompleteAssetIDs.isEmpty ? .info : .warning
             )
 
-            if session.requiresCompleteLocalIndexBeforeExecution,
+            if requiresComplete,
                !result.incompleteAssetIDs.isEmpty {
                 let message = makeLocalIndexIncompleteMessage(
                     from: result,
@@ -1315,6 +1962,7 @@ final class HomeExecutionCoordinator {
             if Task.isCancelled || terminationControl?.shouldDrain == true { return .cancelled }
         }
 
+        var query = HomeRemoteMonthQuery(profileKey: RemoteIndexSyncService.remoteProfileKey(context.profile))
         do {
             if let verifyMonth {
                 try await verifyMonth(month)
@@ -1343,12 +1991,13 @@ final class HomeExecutionCoordinator {
             if !Self.shouldContinueDownloadAfterVerifyFailure(error) {
                 return .failed(message)
             }
+            query.allowsLastConfirmed = true
         }
         if Task.isCancelled || terminationControl?.shouldDrain == true { return .cancelled }
 
         let remoteItems: [RemoteAlbumItem]
         do {
-            remoteItems = downloadRunProgress.pendingItems(try await dataAccess.remoteOnlyItems(month), in: month)
+            remoteItems = downloadRunProgress.pendingItems(try await dataAccess.remoteOnlyItems(month, query), in: month)
         } catch {
             if error is CancellationError || Task.isCancelled || terminationControl?.shouldDrain == true {
                 return .cancelled
@@ -1362,7 +2011,7 @@ final class HomeExecutionCoordinator {
             if plannedMonths.isEmpty {
                 updateEstimatedDownloadTotalBytes(DownloadWorkflowHelper.estimatedDownloadBytes(for: remoteItems) ?? 0)
             } else {
-                updateEstimatedDownloadTotalBytes(await estimatedDownloadBytes(for: plannedMonths))
+                updateEstimatedDownloadTotalBytes(await estimatedDownloadBytes(for: plannedMonths, profile: context.profile))
             }
         }
         if let executionID {
@@ -1387,21 +2036,15 @@ final class HomeExecutionCoordinator {
     }
 
     nonisolated static func shouldContinueDownloadAfterVerifyFailure(_ error: Error) -> Bool {
-        if RemoteFaultLite.classify(error) == .retryable { return true }
+        // A retryable underlying fault does not make a proven-invalid manifest safe to restore.
+        if let failure = MonthManifestStore.VerificationFailure(error) {
+            return failure == .downloadFailed && RemoteFaultLite.classify(error) != .cancelled
+        }
+        if MonthManifestStore.isConfirmedInvalidManifest(error) { return false }
         if let liteError = error as? LiteRepoError {
-            // A whole-repo format failure (repoDamaged — e.g. a directory-only V1 candidate now routed
-            // .damaged — and its siblings repoUnsupported / repoMaintenanceUnavailable) must fail the month
-            // closed, never proceed to a stale-snapshot download that masks the damaged control state and
-            // falsely completes the month. Per-month/transient verify failures stay continuable below.
             return liteError.shouldContinueDownloadVerify
         }
-        let ns = error as NSError
-        // Only the transient missing-manifest signal (-1, cache kept) is continuable. A confirmed-absent
-        // (evicted, -2), a reconcile-pruned-but-flush-failed month (-3, cache still holds the un-pruned rows),
-        // or a confirmed-corrupt (-34/-35) canonical must fail the month closed — never falsely complete from a
-        // cache the verify either evicted or just proved invalid.
-        if ns.domain == "RemoteIndexSyncService", ns.code == -1 { return true }
-        return false
+        return RemoteFaultLite.classify(error) == .retryable
     }
 
     @discardableResult
@@ -1480,12 +2123,13 @@ final class HomeExecutionCoordinator {
             case .started, .iCloudUploadStarted:
                 appendInfoLog(String(format: String(localized: "home.execution.log.uploadStartMonth"), month.displayText))
             case .completed:
+                onUploadMonthSummary?(month, nil)
                 appendInfoLog(String(format: String(localized: "home.execution.log.uploadDoneMonth"), month.displayText))
             case .localUploadCompleted:
+                onUploadMonthSummary?(month, nil)
                 appendInfoLog(String(format: String(localized: "home.execution.log.localUploadDoneMonth"), month.displayText))
             case .uploadFailed:
-                // The executor already emitted a flush-failure error log; the month surfaces via partial-failure state.
-                break
+                onUploadMonthSummary?(month, nil)
             }
         case .started(let totalAssets, let totalBytes):
             updateEstimatedUploadTotalBytes(totalBytes)
@@ -1497,6 +2141,9 @@ final class HomeExecutionCoordinator {
                 level: result.failed > 0 ? .warning : .info
             )
         case .progress(let progress):
+            if let summary = progress.uploadMonthSummary {
+                onUploadMonthSummary?(summary.month, summary)
+            }
             appendLog(progress.effectiveLogMessage, level: progress.logLevel)
         case .transferState(let state):
             updateTransferMetrics(state)
@@ -1513,9 +2160,12 @@ final class HomeExecutionCoordinator {
         estimatedUploadTotalBytes = expectsUpload ? nil : 0
         estimatedDownloadTotalBytes = downloadMonths.isEmpty ? 0 : nil
         transferTracker.clear()
+        peerTransferProgress = nil
         currentTransferMetrics = .inactive
         notifyLogObservers()
-        scheduleDownloadEstimate(for: downloadMonths, generation: transferPlanGeneration)
+        if peerDestination == nil {
+            scheduleDownloadEstimate(for: downloadMonths, generation: transferPlanGeneration)
+        }
     }
 
     private func plannedDownloadMonthsForTransferMetrics() -> [LibraryMonthKey] {
@@ -1523,13 +2173,13 @@ final class HomeExecutionCoordinator {
     }
 
     private func scheduleDownloadEstimate(for months: [LibraryMonthKey], generation: UInt64) {
-        guard !months.isEmpty else {
+        guard !months.isEmpty, let profile = dependencies.appSession.activeProfile else {
             refreshExecutionTransferTotal()
             return
         }
         downloadEstimateTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let totalBytes = await self.estimatedDownloadBytes(for: months)
+            let totalBytes = await self.estimatedDownloadBytes(for: months, profile: profile)
             guard !Task.isCancelled else { return }
             guard self.transferMetricsActive, self.transferPlanGeneration == generation else { return }
             self.estimatedDownloadTotalBytes = totalBytes
@@ -1578,6 +2228,7 @@ final class HomeExecutionCoordinator {
         estimatedUploadTotalBytes = nil
         estimatedDownloadTotalBytes = nil
         transferTracker.clear()
+        peerTransferProgress = nil
         currentTransferMetrics = .inactive
         if notify {
             notifyLogObservers()
@@ -1599,6 +2250,35 @@ final class HomeExecutionCoordinator {
         guard next != currentTransferMetrics else { return }
         currentTransferMetrics = next
         notifyLogObservers()
+    }
+
+    private func makePeerProgress(_ peer: HomePeerConnection?, backup: [LibraryMonthKey],
+                                  download: [LibraryMonthKey], complement: [LibraryMonthKey]) -> PeerExecutionProgress {
+        guard let peer else { return .init() }
+        var weights: [PeerExecutionProgress.Stage: Int] = [:]
+        for month in backup + complement { weights[.upload(month)] = dataAccess.localAssetIDs(month).count }
+        let catalog = peer.catalog.view()
+        for month in download + complement { weights[.download(month)] = catalog?.assetCount(in: month) ?? 0 }
+        return .init(weights: weights)
+    }
+
+    private func refreshPeerProgress() {
+        guard transferMetricsActive, peerDestination != nil else { return }
+        peerTransferProgress = peerExecutionProgress.remainingFraction
+        refreshTransferMetrics()
+    }
+
+    private func updatePeerTransferMetrics(_ snapshot: PeerTransferController.ProgressSnapshot) {
+        guard transferMetricsActive else { return }
+        if peerPassive {
+            peerExecutionProgress.record(.transfer, completed: snapshot.completedItems, total: snapshot.totalItems)
+        }
+        peerTransferProgress = peerExecutionProgress.remainingFraction
+        if let bytes = snapshot.byteProgress {
+            _ = transferTracker.recordTransferredBytes(bytes.transferredBytes, attemptID: bytes.attemptID,
+                                                       now: CFAbsoluteTimeGetCurrent())
+        }
+        refreshTransferMetrics()
     }
 
     private func startTransferMetricsRefreshLoop() {
@@ -1623,7 +2303,9 @@ final class HomeExecutionCoordinator {
 
     private func refreshTransferMetrics() {
         guard transferMetricsActive else { return }
-        let next = transferTracker.snapshot(now: CFAbsoluteTimeGetCurrent())
+        let measured = transferTracker.snapshot(now: CFAbsoluteTimeGetCurrent())
+        let next = peerDestination == nil ? measured : HomeExecutionTransferMetrics(
+            progressFraction: peerTransferProgress, speedBytesPerSecond: measured.speedBytesPerSecond, remainingTimeSeconds: nil)
         guard next != currentTransferMetrics else { return }
         currentTransferMetrics = next
         notifyLogObservers()

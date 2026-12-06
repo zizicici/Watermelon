@@ -24,6 +24,7 @@ struct HomeExecutionSession {
     private(set) var monthPlans: [LibraryMonthKey: MonthPlan] = [:]
     private(set) var assetCountByMonth: [LibraryMonthKey: Int] = [:]
     private(set) var processedCountByMonth: [LibraryMonthKey: Int] = [:]
+    private var peerUploadFractions: [LibraryMonthKey: Double] = [:]
     private(set) var uploadAssetIDsByMonth: [LibraryMonthKey: Set<String>] = [:]
     private(set) var backupMonths: [LibraryMonthKey] = []
     private(set) var downloadMonths: [LibraryMonthKey] = []
@@ -32,7 +33,6 @@ struct HomeExecutionSession {
     private(set) var localIndexPreflightCompleted = false
 
     private var pendingUploadScope: BackupScopeSelection?
-    private var lastSyncTime: CFAbsoluteTime = 0
 
     var isActive: Bool { phase != nil }
     var hasComplementMonths: Bool { !complementMonths.isEmpty }
@@ -81,7 +81,8 @@ struct HomeExecutionSession {
             assetCountByMonth: assetCountByMonth,
             backupMonths: backupMonths,
             downloadMonths: downloadMonths,
-            complementMonths: complementMonths
+            complementMonths: complementMonths,
+            peerUploadFractions: peerUploadFractions
         )
     }
 
@@ -113,8 +114,8 @@ struct HomeExecutionSession {
         }
 
         assetCountByMonth.removeAll()
+        peerUploadFractions.removeAll()
         processedCountByMonth.removeAll()
-        lastSyncTime = 0
 
         uploadPhaseCompleted = (backup + complement).isEmpty
         localIndexPreflightCompleted = false
@@ -125,6 +126,7 @@ struct HomeExecutionSession {
     mutating func reset() {
         phase = nil
         monthPlans.removeAll()
+        peerUploadFractions.removeAll()
         assetCountByMonth.removeAll()
         processedCountByMonth.removeAll()
         uploadAssetIDsByMonth.removeAll()
@@ -134,7 +136,6 @@ struct HomeExecutionSession {
         uploadPhaseCompleted = false
         localIndexPreflightCompleted = false
         pendingUploadScope = nil
-        lastSyncTime = 0
     }
 
     mutating func pause() -> RuntimeTransition? {
@@ -157,7 +158,6 @@ struct HomeExecutionSession {
         case .uploadPaused:
             resumeUploadPhaseMonths()
             phase = .uploading
-            lastSyncTime = 0
             return .upload
         case .downloadPaused:
             applyEvent(.downloadResumed, where: { $0.phase == .downloadPaused })
@@ -173,13 +173,7 @@ struct HomeExecutionSession {
         return pendingUploadScope
     }
 
-    mutating func handleUploadProgress(
-        _ progress: BackupSessionAsyncBridge.UploadProgress,
-        now: CFAbsoluteTime,
-        syncThrottleInterval: CFAbsoluteTime
-    ) -> Bool {
-        let previousDoneCount = monthPlans.values.filter(\.isDone).count
-
+    mutating func handleUploadProgress(_ progress: BackupSessionAsyncBridge.UploadProgress) {
         for month in progress.newlyStartedMonths where monthPlans[month] != nil {
             monthPlans[month]?.apply(.uploadStarted)
         }
@@ -196,20 +190,7 @@ struct HomeExecutionSession {
             monthPlans[month]?.apply(.uploadCompleted)
         }
 
-        let currentDoneCount = monthPlans.values.filter(\.isDone).count
-        let hasNewCompletions = currentDoneCount > previousDoneCount
         processedCountByMonth = progress.processedCountByMonth
-
-        if hasNewCompletions {
-            lastSyncTime = now
-            return true
-        }
-        if !progress.processedCountByMonth.isEmpty,
-           now - lastSyncTime >= syncThrottleInterval {
-            lastSyncTime = now
-            return true
-        }
-        return false
     }
 
     mutating func handleUploadResult(
@@ -311,6 +292,7 @@ struct HomeExecutionSession {
     }
 
     mutating func beginDownloadMonth(_ month: LibraryMonthKey) {
+        peerUploadFractions.removeValue(forKey: month)
         if monthPlans[month]?.phase == .downloadPaused {
             monthPlans[month]?.apply(.downloadResumed)
         } else {
@@ -324,8 +306,18 @@ struct HomeExecutionSession {
         monthPlans[month]?.apply(.uploadCompleted)
     }
 
+    mutating func recordPeerUpload(fraction: Double, for month: LibraryMonthKey) {
+        peerUploadFractions[month] = fraction
+    }
+
     mutating func completeDownloadMonth(_ month: LibraryMonthKey) {
         monthPlans[month]?.apply(.downloadCompleted)
+    }
+
+    mutating func updateDownloadProgress(_ month: LibraryMonthKey, completed: Int, total: Int) {
+        guard monthPlans[month]?.phase == .downloading else { return }
+        assetCountByMonth[month] = max(0, total)
+        processedCountByMonth[month] = min(max(0, completed), max(0, total))
     }
 
     mutating func failDownloadMonth(_ month: LibraryMonthKey, reason: String) {
@@ -376,7 +368,6 @@ struct HomeExecutionSession {
             }
         }
 
-        lastSyncTime = 0
         return BackupScopeSelection(
             selectedAssetIDs: allAssetIDs,
             selectedAssetCount: allAssetIDs.count,

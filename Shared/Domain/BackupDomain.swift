@@ -86,8 +86,16 @@ struct BackupProgress: Sendable {
     let logLevel: ExecutionLogLevel
     let itemEvent: BackupItemEvent?
     let transferState: BackupTransferState?
+    var uploadMonthSummary: BackupUploadMonthSummary? = nil
 
     var effectiveLogMessage: String { logMessage ?? message }
+}
+
+struct BackupUploadMonthSummary: Equatable, Sendable {
+    let month: LibraryMonthKey
+    var photoCount = 0
+    var videoCount = 0
+    var totalSizeBytes: Int64 = 0
 }
 
 enum BackupError: LocalizedError {

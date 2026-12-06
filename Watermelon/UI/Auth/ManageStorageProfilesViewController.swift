@@ -115,30 +115,35 @@ final class ManageStorageProfilesViewController: UIViewController {
 
         let remainingProfileIDs = sections.flatMap(\.profiles).compactMap(\.id).filter { $0 != id }
         do {
-            guard let _ = try dependencies.appRuntimeFlags.withProfileMutationLease(
-                profileID: id,
-                {
-                    guard let liveProfile = try dependencies.databaseManager.fetchServerProfile(id: id) else {
-                        throw RemoteStorageClientError.invalidConfiguration
+            if profile.resolvedStorageType == .iosDevice {
+                try dependencies.peerDeviceProfileStore.forget(profile, remainingProfileIDs: remainingProfileIDs)
+                if dependencies.appSession.activeProfile?.id == id { dependencies.appSession.clear() }
+            } else {
+                guard let _ = try dependencies.appRuntimeFlags.withProfileMutationLease(
+                    profileID: id,
+                    {
+                        guard let liveProfile = try dependencies.databaseManager.fetchServerProfile(id: id) else {
+                            throw RemoteStorageClientError.invalidConfiguration
+                        }
+                        try dependencies.databaseManager.deleteServerProfile(
+                            id: id,
+                            remainingProfileIDs: remainingProfileIDs
+                        )
+                        StorageProfilePersistence.cleanupCredentialsAfterProfileDeletion(
+                            dependencies: dependencies,
+                            profile: liveProfile
+                        )
+                        if dependencies.appSession.activeProfile?.id == id {
+                            dependencies.appSession.clear()
+                        }
                     }
-                    try dependencies.databaseManager.deleteServerProfile(
-                        id: id,
-                        remainingProfileIDs: remainingProfileIDs
+                ) else {
+                    presentAlert(
+                        title: String(localized: "common.error"),
+                        message: String(localized: "storage.error.operationBusy")
                     )
-                    StorageProfilePersistence.cleanupCredentialsAfterProfileDeletion(
-                        dependencies: dependencies,
-                        profile: liveProfile
-                    )
-                    if dependencies.appSession.activeProfile?.id == id {
-                        dependencies.appSession.clear()
-                    }
+                    return false
                 }
-            ) else {
-                presentAlert(
-                    title: String(localized: "common.error"),
-                    message: String(localized: "storage.error.operationBusy")
-                )
-                return false
             }
             sections[indexPath.section].profiles.remove(at: indexPath.row)
             let sectionEmptied = sections[indexPath.section].profiles.isEmpty

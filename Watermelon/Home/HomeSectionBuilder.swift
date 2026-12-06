@@ -9,6 +9,8 @@ final class HomeSectionBuilder {
 
     private(set) var sections: [HomeMergedYearSection] = []
     private(set) var rowLookup: [LibraryMonthKey: HomeMonthRow] = [:]
+    private var uploadSummaries: [LibraryMonthKey: BackupUploadMonthSummary] = [:]
+    private var rowsBeforeUploadPreview: [LibraryMonthKey: HomeMonthRow] = [:]
 
     private let hooks: Hooks
 
@@ -19,8 +21,22 @@ final class HomeSectionBuilder {
     /// Refresh both the row lookup and the sections from the data source. Used for
     /// full structural rebuilds (initial load, scope change, post-execution refresh).
     func rebuildAll() {
-        rowLookup = hooks.allMonthRows()
+        let rows = hooks.allMonthRows()
+        rowsBeforeUploadPreview.removeAll(keepingCapacity: true)
+        rowLookup = uploadSummaries.isEmpty ? rows : rows.mapValues(applyUploadSummary)
         rebuildSections()
+    }
+
+    func committedRow(for month: LibraryMonthKey) -> HomeMonthRow? {
+        rowsBeforeUploadPreview[month] ?? rowLookup[month]
+    }
+
+    func setUploadSummaries(_ summaries: [LibraryMonthKey: BackupUploadMonthSummary]) -> Set<LibraryMonthKey> {
+        guard uploadSummaries != summaries else { return [] }
+        let months = Set(uploadSummaries.keys).union(summaries.keys)
+        let changed = months.filter { uploadSummaries[$0] != summaries[$0] }
+        uploadSummaries = summaries
+        return changed
     }
 
     /// In-place row refresh for the given months. Skips months whose updated row has
@@ -31,8 +47,8 @@ final class HomeSectionBuilder {
         var changed = Set<LibraryMonthKey>()
         for month in months where rowLookup[month] != nil {
             let row = hooks.monthRow(month)
-            guard row.local != nil || row.remote != nil else { continue }
-            rowLookup[month] = row
+            guard row.local != nil || row.remote != nil || uploadSummaries[month] != nil else { continue }
+            rowLookup[month] = applyUploadSummary(to: row)
             changed.insert(month)
         }
         guard !changed.isEmpty else { return changed }
@@ -51,9 +67,22 @@ final class HomeSectionBuilder {
     /// phase (and we want a single section rebuild instead of per-month patches).
     func updateRowsAndRebuild(for months: Set<LibraryMonthKey>) {
         for month in months {
-            rowLookup[month] = hooks.monthRow(month)
+            rowLookup[month] = applyUploadSummary(to: hooks.monthRow(month))
         }
         rebuildSections()
+    }
+
+    private func applyUploadSummary(to row: HomeMonthRow) -> HomeMonthRow {
+        guard let summary = uploadSummaries[row.month] else {
+            rowsBeforeUploadPreview[row.month] = nil
+            return row
+        }
+        rowsBeforeUploadPreview[row.month] = row
+        var row = row
+        row.remote = HomeMonthSummary(month: row.month, assetCount: summary.photoCount + summary.videoCount,
+            photoCount: summary.photoCount, videoCount: summary.videoCount,
+            backedUpCount: nil, totalSizeBytes: summary.totalSizeBytes)
+        return row
     }
 
     private func rebuildSections() {

@@ -560,31 +560,34 @@ nonisolated enum SMBErrorClassifier {
     // Share/client/session/backend faults: the connection or share is the problem, not a missing object.
     // BAD_NETWORK_NAME (share unreachable) and REDIRECTOR_NOT_STARTED (local SMB client not up) live here
     // so they classify retryable, never notFound.
-    private static let connectionUnavailableStatusTokens: Set<String> = [
+    private static let repositoryUnavailableStatusTokens: Set<String> = [
         "0XC0000037", // STATUS_PORT_DISCONNECTED
-        "0XC00000B5", // STATUS_IO_TIMEOUT
-        "0XC00000C3", // STATUS_INVALID_NETWORK_RESPONSE
         "0XC00000C9", // STATUS_NETWORK_NAME_DELETED
         "0XC00000CC", // STATUS_BAD_NETWORK_NAME
         "0XC00000FB", // STATUS_REDIRECTOR_NOT_STARTED
-        "0XC0000128", // STATUS_FILE_CLOSED
         "0XC000020C", // STATUS_CONNECTION_DISCONNECTED
         "0XC000020D", // STATUS_CONNECTION_RESET
         "0XC000023A", // STATUS_CONNECTION_INVALID
         "0XC0000241", // STATUS_CONNECTION_ABORTED
         "0XC000026E", // STATUS_VOLUME_DISMOUNTED
         "STATUS_PORT_DISCONNECTED",
-        "STATUS_IO_TIMEOUT",
-        "STATUS_INVALID_NETWORK_RESPONSE",
         "STATUS_NETWORK_NAME_DELETED",
         "STATUS_BAD_NETWORK_NAME",
         "STATUS_REDIRECTOR_NOT_STARTED",
-        "STATUS_FILE_CLOSED",
         "STATUS_CONNECTION_DISCONNECTED",
         "STATUS_CONNECTION_RESET",
         "STATUS_CONNECTION_INVALID",
         "STATUS_CONNECTION_ABORTED",
-        "STATUS_VOLUME_DISMOUNTED",
+        "STATUS_VOLUME_DISMOUNTED"
+    ]
+
+    private static let connectionUnavailableStatusTokens = repositoryUnavailableStatusTokens.union([
+        "0XC00000B5", // STATUS_IO_TIMEOUT
+        "0XC00000C3", // STATUS_INVALID_NETWORK_RESPONSE
+        "0XC0000128", // STATUS_FILE_CLOSED
+        "STATUS_IO_TIMEOUT",
+        "STATUS_INVALID_NETWORK_RESPONSE",
+        "STATUS_FILE_CLOSED",
         // Server-busy / explicit-retry statuses: back off and reconnect rather than failing the asset.
         "0XC0000205", // STATUS_INSUFF_SERVER_RESOURCES
         "0XC00000BF", // STATUS_NETWORK_BUSY
@@ -592,7 +595,7 @@ nonisolated enum SMBErrorClassifier {
         "STATUS_INSUFF_SERVER_RESOURCES",
         "STATUS_NETWORK_BUSY",
         "STATUS_RETRY"
-    ]
+    ])
 
     private static let connectionUnavailablePOSIXCodes: Set<POSIXErrorCode> = [
         .ENETRESET,
@@ -628,6 +631,10 @@ nonisolated enum SMBErrorClassifier {
             return true
         }
         return !posixErrorCodes(in: error).isDisjoint(with: connectionUnavailablePOSIXCodes)
+    }
+
+    static func isRepositoryUnavailable(_ error: Error) -> Bool {
+        containsAnyStatusToken(repositoryUnavailableStatusTokens, in: error)
     }
 
     private static func containsAnyStatusToken(_ statusTokens: Set<String>, in error: Error) -> Bool {

@@ -4,7 +4,7 @@ import UIKit
 
 // Remote backup data source. Reuses RemoteThumbnailService for the whole local-first load chain
 // (on-device original → original cache → download) and OriginalPhotoCache for persistence.
-final class RemoteMediaSource: MediaBrowserSource, @unchecked Sendable {
+final class RemoteMediaSource: RemoteLibraryMediaSource, @unchecked Sendable {
     enum ProjectionPreparation: Sendable {
         case ready(RemoteBrowserProjection)
         case stale
@@ -50,6 +50,17 @@ final class RemoteMediaSource: MediaBrowserSource, @unchecked Sendable {
             return .stale
         }
         return .ready(projection)
+    }
+
+    func prepareForMerge() async -> RemoteMediaPreparation {
+        switch await prepareProjection() {
+        case .ready(let projection):
+            return .ready(.init(fingerprints: projection.backedUpFingerprints,
+                monthGroupingTimeZone: projection.monthGroupingTimeZone,
+                load: { [self] in await load(projection: projection) }))
+        case .stale: return .stale
+        case .cancelled: return .cancelled
+        }
     }
 
     private func project(projection: RemoteBrowserProjection) async -> [MediaBrowserSection] {
