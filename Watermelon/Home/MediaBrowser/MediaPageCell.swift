@@ -2,10 +2,6 @@ import AVKit
 import PhotosUI
 import UIKit
 
-// One full-screen page in the pager. It renders exactly one of: a zoomable photo, a native Live Photo,
-// or a video (poster → inline player). All view visibility flows through a single `apply(_:)` on the
-// `Display` state — there is no ad-hoc `isHidden` toggling elsewhere. Playback is gated on `isActive`,
-// which the viewer sets for the single centered page, so nothing plays off-screen or leaks across reuse.
 final class MediaPageCell: UICollectionViewCell {
     static let reuseID = "MediaPageCell"
 
@@ -26,6 +22,7 @@ final class MediaPageCell: UICollectionViewCell {
     }
 
     private let scrollView = UIScrollView()
+    private let zoomContentView = UIView()
     private let imageView = UIImageView()
     private lazy var livePhotoView = PHLivePhotoView()
     private let videoContainer = UIView()
@@ -74,20 +71,19 @@ final class MediaPageCell: UICollectionViewCell {
 
     // MARK: - State machine
 
-    // The ONLY place view visibility changes. Every transition goes through here.
     private func apply(_ next: Display) {
+        if scrollView.zoomScale != 1 { scrollView.setZoomScale(1, animated: false) }
         display = next
-        let showsScroll = next == .photo || next == .videoPoster
-        scrollView.isHidden = !showsScroll
+        scrollView.isHidden = next != .photo && next != .livePhoto && next != .videoPoster
+        imageView.isHidden = false
         livePhotoView.isHidden = next != .livePhoto
         videoContainer.isHidden = next != .videoPlaying
         playButton.isHidden = next != .videoPoster
         unavailableLabel.isHidden = next != .unavailable
         if next == .loading { activityIndicator.startAnimating() } else { activityIndicator.stopAnimating() }
 
-        // Only real photos zoom; posters are shown 1:1.
-        scrollView.maximumZoomScale = next == .photo ? 4 : 1
-        if scrollView.zoomScale != 1 { scrollView.setZoomScale(1, animated: false) }
+        let hasLiveStill = next == .videoPoster && item?.isLivePhoto == true && imageView.image != nil
+        scrollView.maximumZoomScale = next == .photo || next == .livePhoto || hasLiveStill ? 4 : 1
     }
 
     // Full reset to a blank, content-free cell. Cancels work and releases heavy resources.
@@ -151,8 +147,7 @@ final class MediaPageCell: UICollectionViewCell {
                         return true
                     }
                     guard applied else { return }
-                    // Keep a sharp still behind the live view for the hero transition — rendering a
-                    // PHLivePhotoView on demand yields a low-res still.
+                    // The display-size still retains more detail when zoomed than the playback preview.
                     if let still = await source.photoImage(for: item) {
                         await MainActor.run {
                             guard let self, !Task.isCancelled,
@@ -211,11 +206,6 @@ final class MediaPageCell: UICollectionViewCell {
 
     // MARK: - Hero transition
 
-    // The currently displayed image (photo, or video/live poster) and its on-screen aspect-fit frame in
-    // window coordinates. Nil when nothing is displayed yet (e.g. still loading, or a native Live Photo).
-    // The displayed still (photo, video/live poster, or the live-photo still kept behind the live view) and
-    // its on-screen aspect-fit frame in window coords. Nil while a video plays, while zoomed, or before the
-    // still is available — those fall back to a plain fade.
     func heroSnapshot() -> (image: UIImage, frameInWindow: CGRect)? {
         guard display != .videoPlaying, scrollView.zoomScale == 1,
               let image = imageView.image, imageView.bounds.width > 0 else { return nil }
@@ -224,9 +214,7 @@ final class MediaPageCell: UICollectionViewCell {
     }
 
     func setHeroContentHidden(_ hidden: Bool) {
-        let alpha: CGFloat = hidden ? 0 : 1
-        imageView.alpha = alpha
-        livePhotoView.alpha = alpha
+        zoomContentView.alpha = hidden ? 0 : 1
     }
 
     // MARK: - Inline video
@@ -333,19 +321,22 @@ final class MediaPageCell: UICollectionViewCell {
 
         scrollView.delegate = self
         scrollView.minimumZoomScale = 1
-        scrollView.maximumZoomScale = 4
+        scrollView.maximumZoomScale = 1
         scrollView.showsVerticalScrollIndicator = false
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.contentInsetAdjustmentBehavior = .never
         scrollView.isHidden = true
         contentView.addSubview(scrollView)
 
-        imageView.contentMode = .scaleAspectFit
-        scrollView.addSubview(imageView)
-
+        scrollView.addSubview(zoomContentView)
+        livePhotoView.delegate = self
         livePhotoView.isHidden = true
-        livePhotoView.contentMode = .scaleAspectFit
-        contentView.addSubview(livePhotoView)
+        for view in [livePhotoView, imageView] {
+            view.contentMode = .scaleAspectFit
+            view.frame = zoomContentView.bounds
+            view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            zoomContentView.addSubview(view)
+        }
 
         videoContainer.backgroundColor = .black
         videoContainer.isHidden = true
@@ -372,7 +363,7 @@ final class MediaPageCell: UICollectionViewCell {
         unavailableLabel.isHidden = true
         contentView.addSubview(unavailableLabel)
 
-        for v in [scrollView, livePhotoView, videoContainer, playButton, activityIndicator, unavailableLabel] {
+        for v in [scrollView, zoomContentView, videoContainer, playButton, activityIndicator, unavailableLabel] {
             v.translatesAutoresizingMaskIntoConstraints = false
         }
         NSLayoutConstraint.activate([
@@ -380,10 +371,12 @@ final class MediaPageCell: UICollectionViewCell {
             scrollView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
             scrollView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
-            livePhotoView.topAnchor.constraint(equalTo: contentView.topAnchor),
-            livePhotoView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
-            livePhotoView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
-            livePhotoView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
+            zoomContentView.topAnchor.constraint(equalTo: scrollView.contentLayoutGuide.topAnchor),
+            zoomContentView.bottomAnchor.constraint(equalTo: scrollView.contentLayoutGuide.bottomAnchor),
+            zoomContentView.leadingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.leadingAnchor),
+            zoomContentView.trailingAnchor.constraint(equalTo: scrollView.contentLayoutGuide.trailingAnchor),
+            zoomContentView.widthAnchor.constraint(equalTo: scrollView.frameLayoutGuide.widthAnchor),
+            zoomContentView.heightAnchor.constraint(equalTo: scrollView.frameLayoutGuide.heightAnchor),
             videoContainer.topAnchor.constraint(equalTo: contentView.topAnchor),
             videoContainer.bottomAnchor.constraint(equalTo: contentView.bottomAnchor),
             videoContainer.leadingAnchor.constraint(equalTo: contentView.leadingAnchor),
@@ -395,18 +388,6 @@ final class MediaPageCell: UICollectionViewCell {
             unavailableLabel.centerYAnchor.constraint(equalTo: contentView.centerYAnchor),
             unavailableLabel.leadingAnchor.constraint(equalTo: contentView.safeAreaLayoutGuide.leadingAnchor, constant: 24),
             unavailableLabel.trailingAnchor.constraint(equalTo: contentView.safeAreaLayoutGuide.trailingAnchor, constant: -24),
-        ])
-
-        // Constrained zoom pattern: image view fills the scroll viewport (edges + size == scrollView) and
-        // aspect-fits, so photos/posters stay pinned + correctly proportioned while zoom still scales.
-        imageView.translatesAutoresizingMaskIntoConstraints = false
-        NSLayoutConstraint.activate([
-            imageView.topAnchor.constraint(equalTo: scrollView.topAnchor),
-            imageView.bottomAnchor.constraint(equalTo: scrollView.bottomAnchor),
-            imageView.leadingAnchor.constraint(equalTo: scrollView.leadingAnchor),
-            imageView.trailingAnchor.constraint(equalTo: scrollView.trailingAnchor),
-            imageView.widthAnchor.constraint(equalTo: scrollView.widthAnchor),
-            imageView.heightAnchor.constraint(equalTo: scrollView.heightAnchor),
         ])
 
         let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap))
@@ -424,11 +405,11 @@ final class MediaPageCell: UICollectionViewCell {
     }
 
     @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
-        guard display == .photo, imageView.image != nil else { return }
+        guard scrollView.maximumZoomScale > 1 else { return }
         if scrollView.zoomScale > 1 {
             scrollView.setZoomScale(1, animated: true)
         } else {
-            let point = gesture.location(in: imageView)
+            let point = gesture.location(in: zoomContentView)
             let size = CGSize(width: scrollView.bounds.width / 2.5, height: scrollView.bounds.height / 2.5)
             let rect = CGRect(x: point.x - size.width / 2, y: point.y - size.height / 2, width: size.width, height: size.height)
             scrollView.zoom(to: rect, animated: true)
@@ -438,11 +419,21 @@ final class MediaPageCell: UICollectionViewCell {
 
 extension MediaPageCell: UIScrollViewDelegate {
     func viewForZooming(in scrollView: UIScrollView) -> UIView? {
-        display == .photo ? imageView : nil
+        zoomContentView
     }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
         onZoomChanged?(scrollView.zoomScale > 1.01)
+    }
+}
+
+extension MediaPageCell: PHLivePhotoViewDelegate {
+    func livePhotoView(_ livePhotoView: PHLivePhotoView, willBeginPlaybackWith playbackStyle: PHLivePhotoViewPlaybackStyle) {
+        if display == .livePhoto { imageView.isHidden = true }
+    }
+
+    func livePhotoView(_ livePhotoView: PHLivePhotoView, didEndPlaybackWith playbackStyle: PHLivePhotoViewPlaybackStyle) {
+        imageView.isHidden = false
     }
 }
 
